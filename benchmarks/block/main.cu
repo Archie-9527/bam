@@ -43,6 +43,9 @@
 #include <algorithm>
 #include <numeric>
 #include <curand_kernel.h>
+#ifdef BAM_IO_PROFILE
+#include "io_profile.h"
+#endif
 
 using error = std::runtime_error;
 using std::string;
@@ -210,10 +213,11 @@ void sequential_access_kernel(Controller** ctrls, page_cache_d_t* pc,  uint32_t 
 
 }
 
-#ifdef LATENCY_BREAKDOWN
+#if defined(LATENCY_BREAKDOWN) && !defined(BAM_IO_PROFILE)
 /**
  * @brief 带 d_clks 参数的随机访问入口，按请求索引传入延迟采样槽。
  */
+template <bool BlockLeader>
 __global__ //__launch_bounds__(64,32)
 void random_access_kernel(Controller** ctrls, page_cache_d_t* pc,  uint32_t n_blocks, uint32_t n_reqs, unsigned long long* req_count, uint32_t num_ctrls, uint64_t max_lba, uint64_t reqs_per_thread, uint32_t access_type, uint8_t* access_type_assignment, ulonglong4* d_clks) {
 #else
@@ -222,28 +226,43 @@ void random_access_kernel(Controller** ctrls, page_cache_d_t* pc,  uint32_t n_bl
  * @details 每个 warp 的 lane 0 选择一个控制器和队列，再广播给其他 lane。
  * 读测试由各线程调用 read_data，直接以线程索引选择接收数据的缓存槽。
  */
+template <bool BlockLeader>
 __global__ //__launch_bounds__(64,32)
-void random_access_kernel(Controller** ctrls, page_cache_d_t* pc,  uint32_t n_blocks, uint32_t n_reqs, unsigned long long* req_count, uint32_t num_ctrls, uint64_t max_lba, uint64_t reqs_per_thread, uint32_t access_type, uint8_t* access_type_assignment) {
+void random_access_kernel(Controller** ctrls, page_cache_d_t* pc,  uint32_t n_blocks, uint32_t n_reqs, unsigned long long* req_count, uint32_t num_ctrls, uint64_t max_lba, uint64_t reqs_per_thread, uint32_t access_type, uint8_t* access_type_assignment
+#ifdef BAM_IO_PROFILE
+                          , const BamIoProfileView* profile
+#endif
+                          ) {
 #endif
 
     //printf("in threads\n");
     uint64_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    if constexpr (BlockLeader) {
+        if (threadIdx.x != 0)
+            return;
+        tid = blockIdx.x;
+    }
     uint32_t laneid = lane_id();
     uint32_t bid = blockIdx.x;
     uint32_t smid = get_smid();
 
     uint32_t ctrl;
     uint32_t queue;
-    if (laneid == 0) {
+    if (BlockLeader || laneid == 0) {
 	//ctrl = smid % (pc->n_ctrls);
         ctrl = pc->ctrl_counter->fetch_add(1, cuda::std::memory_order_relaxed) % (pc->n_ctrls);
         queue = ctrls[ctrl]->queue_counter.fetch_add(1, cuda::std::memory_order_relaxed) %  (ctrls[ctrl]->n_qps);
         //queue = smid % (ctrls[ctrl]->n_qps);
     }
-    ctrl =  __shfl_sync(0xFFFFFFFF, ctrl, 0);
-    queue =  __shfl_sync(0xFFFFFFFF, queue, 0);
+    if constexpr (!BlockLeader) {
+        ctrl = __shfl_sync(0xFFFFFFFF, ctrl, 0);
+        queue = __shfl_sync(0xFFFFFFFF, queue, 0);
+    }
+#ifdef BAM_IO_PROFILE
+    const uint32_t queue_index = profile->controller_offsets[ctrl] + queue;
+#endif
 
-#ifdef LATENCY_BREAKDOWN
+#if defined(LATENCY_BREAKDOWN) && !defined(BAM_IO_PROFILE)
     ulonglong4 clks;
 #endif
     curandState state;
@@ -262,7 +281,9 @@ void random_access_kernel(Controller** ctrls, page_cache_d_t* pc,  uint32_t n_bl
                 access_data(pc, (ctrls[ctrl]->d_qps)+(queue),start_block, n_blocks, tid, opcode);
             }
             else if (access_type == READ) {
-#ifdef LATENCY_BREAKDOWN
+#ifdef BAM_IO_PROFILE
+                read_data(pc, ctrls[ctrl]->d_qps + queue, start_block, n_blocks, tid, profile, queue_index);
+#elif defined(LATENCY_BREAKDOWN)
                 uint64_t idx = i * n_reqs + tid;
                 read_data(pc, (ctrls[ctrl]->d_qps)+(queue),start_block, n_blocks, tid, &d_clks[idx]);
 #else
@@ -306,6 +327,27 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+
+    if (settings.blockLeader && (!settings.random || settings.accessType != READ || settings.blkSize != 64)) {
+        fprintf(stderr, "--block_leader requires random reads and --blk_size=64\n");
+        return 1;
+    }
+    const uint64_t b_size = settings.blkSize;
+    const uint64_t g_size = (settings.numThreads + b_size - 1) / b_size;
+    const uint64_t n_threads = b_size * g_size;
+    const uint64_t n_submitters = settings.blockLeader ? g_size : n_threads;
+#ifdef BAM_IO_PROFILE
+    if (!settings.random || settings.accessType != READ) {
+        fprintf(stderr, "BAM_IO_PROFILE collects random reads only\n");
+        return 1;
+    }
+    // Each logical read can submit at most one additional physical READ.
+    if (n_submitters == 0 || settings.numReqs > UINT32_MAX / 2u / n_submitters ||
+        settings.ioProfileSkip + settings.ioProfileTickets > UINT32_MAX) {
+        fprintf(stderr, "I/O profile run or timing window exceeds the 32-bit SQ ticket range\n");
+        return 1;
+    }
+#endif
 
     cudaDeviceProp properties;
     if (cudaGetDeviceProperties(&properties, settings.cudaDevice) != cudaSuccess)
@@ -367,18 +409,13 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < n_ctrls; i++)
             cuda_err_chk(cudaMemcpy(d_ctrls+i, &(ctrls[i]->d_ctrl), sizeof(Controller*), cudaMemcpyHostToDevice));
         */
-        uint64_t b_size = settings.blkSize;//64;
-        uint64_t g_size = (settings.numThreads + b_size - 1)/b_size;//80*16;
-        uint64_t n_threads = b_size * g_size;
-
-
         uint64_t page_size = settings.pageSize;
         uint64_t n_pages = settings.numPages;
         uint64_t total_cache_size = (page_size * n_pages);
         //uint64_t n_pages = total_cache_size/page_size;
         //
-        if (n_pages < n_threads) {
-            std::cerr << "Please provide enough pages. Number of pages must be greater than or equal to the number of threads!\n";
+        if (n_pages < n_submitters) {
+            std::cerr << "Please provide at least one page per submitting thread.\n";
             exit(1);
         }
 
@@ -425,8 +462,11 @@ int main(int argc, char** argv) {
             cuda_err_chk(cudaMemcpy(d_access_assignment, access_assignment, n_threads*sizeof(uint8_t), cudaMemcpyHostToDevice));
         }
 
-#ifdef LATENCY_BREAKDOWN
-        uint64_t n_total_reqs = n_threads * settings.numReqs;
+#ifdef BAM_IO_PROFILE
+        BlockIoProfile profile(ctrls, settings.cudaDevice, settings.ioProfileSkip,
+                               settings.ioProfileTickets, settings.ioProfileStride);
+#elif defined(LATENCY_BREAKDOWN)
+        uint64_t n_total_reqs = n_submitters * settings.numReqs;
         ulonglong4* clks;
         ulonglong4* d_clks;
         if (settings.random) {
@@ -440,13 +480,27 @@ int main(int argc, char** argv) {
         }
         Event before;
         std::cout << "atlaunch kernel\n";
-        if (settings.random)
-#ifdef LATENCY_BREAKDOWN
-            random_access_kernel<<<g_size, b_size>>>(h_pc.pdt.d_ctrls, d_pc, nlb, n_threads, d_req_count, settings.n_ctrls, max_lba, settings.numReqs, settings.accessType, d_access_assignment, d_clks);
-#else
-            random_access_kernel<<<g_size, b_size>>>(h_pc.pdt.d_ctrls, d_pc, nlb, n_threads, d_req_count, settings.n_ctrls, max_lba, settings.numReqs, settings.accessType, d_access_assignment);
+        if (settings.random) {
+            if (settings.blockLeader) {
+                random_access_kernel<true><<<g_size, b_size>>>(h_pc.pdt.d_ctrls, d_pc, nlb, n_submitters,
+                    d_req_count, settings.n_ctrls, max_lba, settings.numReqs, settings.accessType, d_access_assignment
+#ifdef BAM_IO_PROFILE
+                    , profile.device_view()
+#elif defined(LATENCY_BREAKDOWN)
+                    , d_clks
 #endif
-        else
+                    );
+            } else {
+                random_access_kernel<false><<<g_size, b_size>>>(h_pc.pdt.d_ctrls, d_pc, nlb, n_submitters,
+                    d_req_count, settings.n_ctrls, max_lba, settings.numReqs, settings.accessType, d_access_assignment
+#ifdef BAM_IO_PROFILE
+                    , profile.device_view()
+#elif defined(LATENCY_BREAKDOWN)
+                    , d_clks
+#endif
+                    );
+            }
+        } else
             sequential_access_kernel<<<g_size, b_size>>>(h_pc.pdt.d_ctrls, d_pc, nlb, n_threads, d_req_count, settings.n_ctrls, settings.numReqs, settings.accessType, d_access_assignment);
         Event after;
 
@@ -494,12 +548,16 @@ int main(int argc, char** argv) {
         }
 
         double elapsed = after - before;
-        uint64_t ios = g_size*b_size*settings.numReqs; /**< 主请求循环数，额外 READ 由 GPU 端独立计数。 */
+        uint64_t ios = n_submitters * settings.numReqs; /**< 主请求循环数，额外 READ 由 GPU 端独立计数。 */
         uint64_t data = ios*page_size;
         double iops = ((double)ios)/(elapsed/1000000);
         double bandwidth = (((double)data)/(elapsed/1000000))/(1024ULL*1024ULL*1024ULL);
         std::cout << std::dec << "Elapsed Time: " << elapsed << "\tNumber of Ops: "<< ios << "\tData Size (bytes): " << data << std::endl;
         std::cout << std::dec << "Ops/sec: " << iops << "\tEffective Bandwidth(GB/S): " << bandwidth << std::endl;
+#ifdef BAM_IO_PROFILE
+        uint64_t extra_reads = 0;
+        cuda_err_chk(cudaMemcpy(&extra_reads, h_pc.pdt.extra_reads, sizeof(extra_reads), cudaMemcpyDeviceToHost));
+#endif
         h_pc.print_reset_stats();
         //std::cout << std::dec << ctrls[0]->ns.lba_data_size << std::endl;
 
@@ -509,6 +567,10 @@ int main(int argc, char** argv) {
 
         for (size_t i = 0 ; i < settings.n_ctrls; i++)
             delete ctrls[i];
+#ifdef BAM_IO_PROFILE
+        profile.write_csvs(settings.ioProfilePrefix, ios, extra_reads, n_threads, b_size,
+                           settings.blockLeader, page_size, elapsed);
+#endif
         //hexdump(ret_array, n_pages*page_size);
 /*
         cudaFree(d_qp);
@@ -521,7 +583,7 @@ int main(int argc, char** argv) {
 
         //std::cout << RAND_MAX << std::endl;
 
-#ifdef LATENCY_BREAKDOWN
+#if defined(LATENCY_BREAKDOWN) && !defined(BAM_IO_PROFILE)
         if (settings.random) {
             int smClock = get_sm_clock(settings.cudaDevice);
 

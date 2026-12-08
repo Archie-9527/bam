@@ -568,7 +568,11 @@ struct page_cache_d_t {
 };
 
 
-__device__ void read_data(page_cache_d_t* pc, QueuePair* qp, const uint64_t starting_lba, const uint64_t n_blocks, const unsigned long long pc_entry);
+__device__ void read_data(page_cache_d_t* pc, QueuePair* qp, const uint64_t starting_lba, const uint64_t n_blocks, const unsigned long long pc_entry
+#ifdef BAM_IO_PROFILE
+                          , const BamIoProfileView* profile = nullptr, uint32_t profile_queue = 0
+#endif
+                          );
 __device__ void write_data(page_cache_d_t* pc, QueuePair* qp, const uint64_t starting_lba, const uint64_t n_blocks, const unsigned long long pc_entry);
 
 __forceinline__
@@ -2047,7 +2051,11 @@ inline __device__ void access_data_async(page_cache_d_t* pc, QueuePair* qp, cons
  * @param pc_pos 本调用在协调计数器中登记的位置。
  * @param pc_prev_head 本调用登记时观察到的覆盖进度。
  */
-inline __device__ void enqueue_second(page_cache_d_t* pc, QueuePair* qp, const uint64_t starting_lba, nvm_cmd_t* cmd, const uint16_t cid, const uint64_t pc_pos, const uint64_t pc_prev_head) {
+inline __device__ void enqueue_second(page_cache_d_t* pc, QueuePair* qp, const uint64_t starting_lba, nvm_cmd_t* cmd, const uint16_t cid, const uint64_t pc_pos, const uint64_t pc_prev_head
+#ifdef BAM_IO_PROFILE
+                                      , const BamIoProfileView* profile, uint32_t profile_queue
+#endif
+                                      ) {
     nvm_cmd_rw_blks(cmd, starting_lba, 1);
     unsigned int ns = 8;
     uint32_t spins = 0;
@@ -2073,9 +2081,18 @@ inline __device__ void enqueue_second(page_cache_d_t* pc, QueuePair* qp, const u
             if (qlv == 0) {
                 uint64_t cur_pc_tail;// = pc->q_tail.load(cuda::std::memory_order_acquire);
 
+#ifdef BAM_IO_PROFILE
+                BamIoProbe extra_probe{profile, profile_queue};
+                extra_probe.sample.extra_read = true;
+                BamIoProbe* probe = profile ? &extra_probe : nullptr;
+                uint16_t sq_pos = sq_enqueue(&qp->sq, cmd, pc->q_tail, &cur_pc_tail, probe);
+                uint32_t head, head_;
+                uint32_t cq_pos = cq_poll(&qp->cq, cid, &head, &head_, probe);
+#else
                 uint16_t sq_pos = sq_enqueue(&qp->sq, cmd, pc->q_tail, &cur_pc_tail);
                 uint32_t head, head_;
                 uint32_t cq_pos = cq_poll(&qp->cq, cid, &head, &head_);
+#endif
 
                 pc->q_head->store(cur_pc_tail, cuda::std::memory_order_release);
                 pc->q_lock->store(0, cuda::std::memory_order_release);
@@ -2105,7 +2122,11 @@ inline __device__ void enqueue_second(page_cache_d_t* pc, QueuePair* qp, const u
  * @param n_blocks 实际逻辑块数。
  * @param pc_entry 接收所读数据的 GPU 缓存槽。
  */
-inline __device__ void read_data(page_cache_d_t* pc, QueuePair* qp, const uint64_t starting_lba, const uint64_t n_blocks, const unsigned long long pc_entry) {
+inline __device__ void read_data(page_cache_d_t* pc, QueuePair* qp, const uint64_t starting_lba, const uint64_t n_blocks, const unsigned long long pc_entry
+#ifdef BAM_IO_PROFILE
+                                 , const BamIoProfileView* profile, uint32_t profile_queue
+#endif
+                                 ) {
     //uint64_t starting_lba = starting_byte >> qp->block_size_log;
     //uint64_t rem_bytes = starting_byte & qp->block_size_minus_1;
     //uint64_t end_lba = CEIL((starting_byte+num_bytes), qp->block_size);
@@ -2127,12 +2148,22 @@ inline __device__ void read_data(page_cache_d_t* pc, QueuePair* qp, const uint64
     ////printf("tid: %llu\tstart_lba: %llu\tn_blocks: %llu\tprp1: %p\n", (unsigned long long) (threadIdx.x+blockIdx.x*blockDim.x), (unsigned long long) starting_lba, (unsigned long long) n_blocks, (void*) prp1);
     nvm_cmd_data_ptr(&cmd, prp1, prp2);
     nvm_cmd_rw_blks(&cmd, starting_lba, n_blocks);
+#ifdef BAM_IO_PROFILE
+    BamIoProbe main_probe{profile, profile_queue};
+    BamIoProbe* probe = profile ? &main_probe : nullptr;
+    uint16_t sq_pos = sq_enqueue(&qp->sq, &cmd, nullptr, nullptr, probe);
+#else
     uint16_t sq_pos = sq_enqueue(&qp->sq, &cmd);
+#endif
     uint32_t head, head_;
     uint64_t pc_pos;
     uint64_t pc_prev_head;
 
+#ifdef BAM_IO_PROFILE
+    uint32_t cq_pos = cq_poll(&qp->cq, cid, &head, &head_, probe);
+#else
     uint32_t cq_pos = cq_poll(&qp->cq, cid, &head, &head_);
+#endif
 
     qp->cq.tail.fetch_add(1, cuda::std::memory_order_acq_rel);
     pc_prev_head = pc->q_head->load(cuda::std::memory_order_relaxed);
@@ -2143,7 +2174,11 @@ inline __device__ void read_data(page_cache_d_t* pc, QueuePair* qp, const uint64
 
 
     //enqueue_second(page_cache_d_t* pc, QueuePair* qp, const uint64_t starting_lba, nvm_cmd_t* cmd, const uint16_t cid, const uint64_t pc_pos, const uint64_t pc_prev_head)
+#ifdef BAM_IO_PROFILE
+    enqueue_second(pc, qp, starting_lba, &cmd, cid, pc_pos, pc_prev_head, profile, profile_queue);
+#else
     enqueue_second(pc, qp, starting_lba, &cmd, cid, pc_pos, pc_prev_head);
+#endif
 
 
 

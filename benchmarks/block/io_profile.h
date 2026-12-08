@@ -1,0 +1,183 @@
+#ifndef BAM_BLOCK_IO_PROFILE_H
+#define BAM_BLOCK_IO_PROFILE_H
+
+#include <bam_io_profile.h>
+#include <buffer.h>
+#include <ctrl.h>
+#include <fstream>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+class BlockIoProfile {
+    struct Queue {
+        size_t controller;
+        uint16_t qid;
+        uint32_t depth;
+        uint64_t histogram_offset;
+    };
+
+    std::vector<Queue> queues;
+    uint64_t histogram_size = 0;
+    BufferPtr samples, publish_times, doorbells, histogram_offsets, controller_offsets, gpu_view;
+    BamIoProfileView view{};
+
+    template <typename T>
+    static BufferPtr allocate(size_t count, uint32_t gpu)
+    {
+        if (count > std::numeric_limits<size_t>::max() / sizeof(T))
+            throw std::runtime_error("I/O profile buffer size overflow");
+        const size_t bytes = count * sizeof(T);
+        BufferPtr buffer = createBuffer(bytes, gpu);
+        cuda_err_chk(cudaMemset(buffer.get(), 0, bytes));
+        return buffer;
+    }
+
+    template <typename T>
+    static std::vector<T> read_buffer(const T* device, size_t count)
+    {
+        std::vector<T> values(count);
+        cuda_err_chk(cudaMemcpy(values.data(), device, count * sizeof(T), cudaMemcpyDeviceToHost));
+        return values;
+    }
+
+    static std::ofstream output_csv(const std::string& path)
+    {
+        std::ofstream out(path);
+        if (!out)
+            throw std::runtime_error("Cannot open I/O profile output " + path);
+        out.exceptions(std::ios::failbit | std::ios::badbit);
+        return out;
+    }
+
+public:
+    BlockIoProfile(const std::vector<Controller*>& ctrls, uint32_t gpu,
+                   uint32_t first_ticket, uint32_t ticket_count, uint32_t stride)
+    {
+        std::vector<uint32_t> ctrl_offsets;
+        std::vector<uint64_t> hist_offsets;
+        for (size_t i = 0; i < ctrls.size(); ++i) {
+            ctrl_offsets.push_back(queues.size());
+            for (size_t q = 0; q < ctrls[i]->n_qps; ++q) {
+                const auto& sq = ctrls[i]->h_qps[q]->sq;
+                queues.push_back({i, sq.no, sq.qs, histogram_size});
+                hist_offsets.push_back(histogram_size);
+                histogram_size += uint64_t{sq.qs} + 1;
+            }
+        }
+        if (queues.empty())
+            throw std::runtime_error("I/O profiling requires at least one SQ");
+
+        view.first_ticket = first_ticket;
+        view.ticket_count = ticket_count;
+        view.stride = stride;
+        view.samples_per_queue = (uint64_t{ticket_count} + stride - 1) / stride;
+        samples = allocate<BamIoSample>(queues.size() * view.samples_per_queue, gpu);
+        publish_times = allocate<uint64_t>(queues.size() * ticket_count, gpu);
+        doorbells = allocate<unsigned long long>(histogram_size, gpu);
+        histogram_offsets = allocate<uint64_t>(hist_offsets.size(), gpu);
+        controller_offsets = allocate<uint32_t>(ctrl_offsets.size(), gpu);
+        cuda_err_chk(cudaMemcpy(histogram_offsets.get(), hist_offsets.data(),
+                                hist_offsets.size() * sizeof(uint64_t), cudaMemcpyHostToDevice));
+        cuda_err_chk(cudaMemcpy(controller_offsets.get(), ctrl_offsets.data(),
+                                ctrl_offsets.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
+        view.samples = static_cast<BamIoSample*>(samples.get());
+        view.publish_ns = static_cast<uint64_t*>(publish_times.get());
+        view.doorbell_counts = static_cast<unsigned long long*>(doorbells.get());
+        view.histogram_offsets = static_cast<const uint64_t*>(histogram_offsets.get());
+        view.controller_offsets = static_cast<const uint32_t*>(controller_offsets.get());
+        gpu_view = allocate<BamIoProfileView>(1, gpu);
+        cuda_err_chk(cudaMemcpy(gpu_view.get(), &view, sizeof(view), cudaMemcpyHostToDevice));
+    }
+
+    const BamIoProfileView* device_view() const { return static_cast<const BamIoProfileView*>(gpu_view.get()); }
+
+    void write_csvs(const std::string& prefix, uint64_t logical_reads, uint64_t extra_reads,
+                    uint64_t threads, uint64_t block_size, bool block_leader,
+                    uint64_t io_size, double elapsed_us) const
+    {
+        auto times = read_buffer(view.publish_ns, queues.size() * view.ticket_count);
+        const auto records = read_buffer(view.samples, queues.size() * view.samples_per_queue);
+        const auto counts = read_buffer(view.doorbell_counts, histogram_size);
+        uint64_t total_doorbells = 0;
+        uint64_t published_sqes = 0;
+        for (const Queue& queue : queues) {
+            for (uint32_t batch = 1; batch <= queue.depth; ++batch) {
+                const uint64_t count = counts[queue.histogram_offset + batch];
+                total_doorbells += count;
+                published_sqes += count * batch;
+            }
+        }
+        if (published_sqes != logical_reads + extra_reads)
+            throw std::runtime_error("I/O profile SQE count differs from main plus extra READs");
+
+        auto req_out = output_csv(prefix + "-requests.csv");
+        req_out << "controller,qid,ticket,read_kind,cq_status,cqe_checks,cqe_phase_misses,cqe_other_cids,"
+                   "cq_poll_ns,sq_slot_wait_ns,sqe_write_ns,sq_publish_wait_ns,sq_tail_lock_waits,"
+                   "ticket_start_ns,slot_ready_ns,sqe_ready_ns,sq_doorbell_ns\n";
+        auto db_out = output_csv(prefix + "-doorbells.csv");
+        db_out << "controller,qid,sq_depth,sqes_per_doorbell,doorbell_count\n";
+        size_t sample_count = 0;
+
+        for (size_t q = 0; q < queues.size(); ++q) {
+            const Queue& queue = queues[q];
+            const size_t time_base = q * view.ticket_count;
+            uint64_t next_publication = 0;
+            // Each batch timestamp was stored at its last ticket. Fill the
+            // earlier entries of that batch by walking backward.
+            for (size_t i = view.ticket_count; i > 0; --i) {
+                uint64_t& timestamp = times[time_base + i - 1];
+                if (timestamp != 0)
+                    next_publication = timestamp;
+                else
+                    timestamp = next_publication;
+            }
+
+            const size_t sample_base = q * view.samples_per_queue;
+            for (size_t i = 0; i < view.samples_per_queue; ++i) {
+                const BamIoSample& sample = records[sample_base + i];
+                if (!sample.completed)
+                    continue;
+
+                const uint32_t relative = sample.ticket - view.first_ticket;
+                if (relative >= view.ticket_count)
+                    throw std::runtime_error("I/O profile sample ticket is outside its timing window");
+                const uint64_t publication = times[time_base + relative];
+                if (publication == 0 || publication < sample.sqe_ready_ns ||
+                    sample.sqe_ready_ns < sample.slot_ready_ns || sample.slot_ready_ns < sample.ticket_start_ns)
+                    throw std::runtime_error("I/O profile sample has a missing or unordered timestamp");
+
+                const uint64_t checks = sample.cq_phase_misses + sample.cq_other_cids + 1;
+                req_out << queue.controller << ',' << queue.qid << ',' << sample.ticket << ','
+                        << (sample.extra_read ? "extra" : "main") << ',' << sample.cq_status << ','
+                        << checks << ',' << sample.cq_phase_misses << ',' << sample.cq_other_cids << ','
+                        << sample.cq_poll_ns << ',' << sample.slot_ready_ns - sample.ticket_start_ns << ','
+                        << sample.sqe_ready_ns - sample.slot_ready_ns << ',' << publication - sample.sqe_ready_ns
+                        << ',' << sample.sq_tail_lock_waits << ',' << sample.ticket_start_ns << ','
+                        << sample.slot_ready_ns << ',' << sample.sqe_ready_ns << ',' << publication << '\n';
+                ++sample_count;
+            }
+
+            for (uint32_t batch = 1; batch <= queue.depth; ++batch) {
+                const uint64_t count = counts[queue.histogram_offset + batch];
+                if (count != 0)
+                    db_out << queue.controller << ',' << queue.qid << ',' << queue.depth << ','
+                           << batch << ',' << count << '\n';
+            }
+        }
+        req_out.close();
+        db_out.close();
+
+        auto run_out = output_csv(prefix + "-run.csv");
+        run_out << "threads,block_size,block_leader,io_bytes,qps,logical_reads,extra_reads,"
+                   "published_sqes,sq_doorbells,sampled_reads,ticket_skip,ticket_window,sample_stride,elapsed_us\n";
+        run_out << threads << ',' << block_size << ',' << block_leader << ',' << io_size << ',' << queues.size()
+                << ',' << logical_reads << ',' << extra_reads << ',' << published_sqes << ',' << total_doorbells
+                << ',' << sample_count << ',' << view.first_ticket << ',' << view.ticket_count
+                << ',' << view.stride << ',' << elapsed_us << '\n';
+        run_out.close();
+    }
+};
+
+#endif

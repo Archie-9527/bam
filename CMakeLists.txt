@@ -32,6 +32,7 @@ set (no_cuda false CACHE BOOL "Do not build library with CUDA support")
 set (no_cc false CACHE BOOL "Do not assume cache-coherent architecture")
 set (no_fio true CACHE BOOL "Do not build FIO plugin")
 set (BUILD_SHARED_LIBS true CACHE BOOL "Build shared library, set to false for static")
+option(BAM_IO_PROFILE "Collect SQ/CQ measurements in nvm-block-bench" OFF)
 
 if (no_smartio)
     set (no_smartio_samples true)

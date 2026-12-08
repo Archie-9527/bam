@@ -202,6 +202,41 @@ sudo ./bin/nvm-block-bench --threads=262144 --blk_size=64 --reqs=1 --pages=26214
 
 Disclaimer: The NVMe SSD I was using supports 128 queues each with 1024 depth. However, even if your SSD supports less number of queues and/or less depth the system will automatically use the numbers reported by your device if you specify larger numbers.
 
+### SQ/CQ profiling for random reads
+
+Configure `BAM_IO_PROFILE=ON` to build an instrumented `nvm-block-bench`.
+The option defaults to `OFF`, which compiles out the probes and CSV exporter.
+Use separate build directories for throughput and profiling runs. On a CUDA
+Linux host with the BaM driver and the target device already configured:
+
+```bash
+cmake -S . -B build-profile -DCMAKE_BUILD_TYPE=Release -DBAM_IO_PROFILE=ON
+cmake --build build-profile --target block-benchmark-module -j
+
+sudo build-profile/bin/nvm-block-bench --random=true --access_type=0 \
+  --threads=4096 --blk_size=64 --reqs=64 --pages=4096 --page_size=4096 \
+  --num_queues=16 --queue_depth=512 --io_profile_prefix=./bam-io
+```
+
+Add `--block_leader=true` to issue a read from thread 0 of each 64-thread
+block. `--threads` still controls the launch size. The default issues reads
+from all lanes. The workload switch also works in an uninstrumented build.
+
+The benchmark exports three CSVs after the run:
+
+| File | Contents |
+| --- | --- |
+| `<prefix>-requests.csv` | Sampled physical READs, tagged `main` or `extra`. Includes CQE checks grouped by phase and CID, CQ poll duration, and SQ slot wait, SQE write and publication durations in GPU nanoseconds. The publication timestamp is taken on the thread issuing the SQ MMIO store. |
+| `<prefix>-doorbells.csv` | Full-run per-SQ histogram of SQEs published per SQ doorbell. |
+| `<prefix>-run.csv` | Launch shape, actual QP count, logical and extra READ counts, and physical SQE and SQ doorbell totals. |
+
+`--io_profile_skip` sets the starting SQ ticket of the timing window per
+queue (default 0), `--io_profile_tickets` sets its length (default 8192),
+and `--io_profile_stride` samples one ticket per group of that size
+(default 64). Set the stride to 1 for a small diagnostic run. The CQ poll
+duration includes device wait time. Counts reflect software CQE checks and
+GPU-issued SQ doorbell stores. Use the `OFF` build for throughput measurements.
+
 
 
 # Example Applications

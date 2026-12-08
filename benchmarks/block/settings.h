@@ -55,6 +55,13 @@ struct Settings
     uint64_t ratio;
     uint64_t ssdtype;
     const char*     input;
+    bool            blockLeader;
+#ifdef BAM_IO_PROFILE
+    const char*     ioProfilePrefix;
+    uint64_t        ioProfileStride;
+    uint64_t        ioProfileSkip;
+    uint64_t        ioProfileTickets;
+#endif
     Settings();
     void parseArguments(int argc, char** argv);
 
@@ -390,6 +397,13 @@ void Settings::parseArguments(int argc, char** argv)
         {'o', OptionPtr(new Range(accessType, 0, 3, "access_type", "type of access to make: 0->read, 1->write, 2->mixed", "0"))},
         {'s', OptionPtr(new Range(ratio, 0, 100, "ratio", "ratio split for % of mixed accesses that are read", "100"))},
         {'S', OptionPtr(new Range(ssdtype, 0, 2, "ssd", "type of SSD to use 0->Samsung, 1->Intel", "0"))},
+        {'L', OptionPtr(new Option<bool>(blockLeader, "bool", "block_leader", "Only thread 0 issues reads in each 64-thread block", "false"))},
+#ifdef BAM_IO_PROFILE
+        {256, OptionPtr(new Option<const char*>(ioProfilePrefix, "path", "io_profile_prefix", "Prefix for I/O profile CSVs", "bam-io"))},
+        {257, OptionPtr(new Range(ioProfileStride, 1, UINT32_MAX, "io_profile_stride", "Sample one request per this many SQ tickets", "64"))},
+        {258, OptionPtr(new Range(ioProfileSkip, 0, UINT32_MAX, "io_profile_skip", "Skip this many SQ tickets per queue for timing samples", "0"))},
+        {259, OptionPtr(new Range(ioProfileTickets, 1, UINT32_MAX, "io_profile_tickets", "Number of SQ tickets per queue in the timing window", "8192"))},
+#endif
     };
 
     string optionString;
@@ -487,6 +501,13 @@ Settings::Settings()
     ratio = 100;
     input = nullptr;
     ssdtype =0;
+    blockLeader = false;
+#ifdef BAM_IO_PROFILE
+    ioProfilePrefix = "bam-io";
+    ioProfileStride = 64;
+    ioProfileSkip = 0;
+    ioProfileTickets = 8192;
+#endif
 }
 
 

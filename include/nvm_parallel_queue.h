@@ -27,6 +27,9 @@
 #include "nvm_util.h"
 #include <cuda/atomic>
 #include <cuda/std/atomic>
+#ifdef BAM_IO_PROFILE
+#include "bam_io_profile.h"
+#endif
 #define LOCKED   1
 #define UNLOCKED 0
 
@@ -220,14 +223,26 @@ typedef ulonglong4 copy_type;
  * @details 写好命令后设置 tail_mark。持有 tail_lock 的线程推进连续就绪的区间，并通过 MMIO 写 SQ doorbell。
  */
 inline __device__
-uint16_t sq_enqueue(nvm_queue_t* sq, nvm_cmd_t* cmd, cuda::atomic<uint64_t, cuda::thread_scope_device>* pc_tail =NULL, uint64_t * cur_pc_tail=NULL) {
+uint16_t sq_enqueue(nvm_queue_t* sq, nvm_cmd_t* cmd, cuda::atomic<uint64_t, cuda::thread_scope_device>* pc_tail =NULL, uint64_t * cur_pc_tail=NULL
+#ifdef BAM_IO_PROFILE
+                    , BamIoProbe* probe = nullptr
+#endif
+                    ) {
 
     //uint32_t mask = __activemask();
     //uint32_t active_count = __popc(mask);
     //uint32_t leader = __ffs(mask) - 1;
     //uint32_t lane = lane_id();
     uint32_t ticket;
+#ifdef BAM_IO_PROFILE
+    const uint64_t ticket_start_ns = probe ? bam_io_timestamp() : 0;
+#endif
     ticket = sq->in_ticket.fetch_add(1, cuda::std::memory_order_relaxed);
+#ifdef BAM_IO_PROFILE
+    if (probe)
+        probe->select_ticket(ticket, ticket_start_ns);
+    const bool sampled = probe && probe->sampled;
+#endif
     /* if (lane == leader) { */
     /*     ticket = sq->in_ticket.fetch_add(active_count, cuda::std::memory_order_acquire); */
     /* } */
@@ -288,6 +303,10 @@ uint16_t sq_enqueue(nvm_queue_t* sq, nvm_cmd_t* cmd, cuda::atomic<uint64_t, cuda
 /* #endif */
 /*     } */
 
+#ifdef BAM_IO_PROFILE
+    if (sampled)
+        probe->sample.slot_ready_ns = bam_io_timestamp();
+#endif
     copy_type* queue_loc = ((copy_type*)(((nvm_cmd_t*)(sq->vaddr)) + pos));
     copy_type* cmd_ = ((copy_type*)(cmd->dword));
     //printf("+++tid: %llu\tcid: %llu\tsq_loc: %llx\tpos: %llu\n", (unsigned long long) (threadIdx.x+blockIdx.x*blockDim.x), (unsigned long long) (cmd->dword[0] >> 16), (unsigned long long) queue_loc, (unsigned long long) pos);
@@ -311,6 +330,10 @@ uint16_t sq_enqueue(nvm_queue_t* sq, nvm_cmd_t* cmd, cuda::atomic<uint64_t, cuda
     for (uint32_t i = 0; i < 64/sizeof(copy_type); i++) {
         queue_loc[i] = cmd_[i];
     }
+#ifdef BAM_IO_PROFILE
+    if (sampled)
+        probe->sample.sqe_ready_ns = bam_io_timestamp();
+#endif
 
 
 
@@ -351,6 +374,9 @@ uint16_t sq_enqueue(nvm_queue_t* sq, nvm_cmd_t* cmd, cuda::atomic<uint64_t, cuda
                 uint32_t cur_tail = sq->tail.load(cuda::std::memory_order_relaxed);
 
                 uint32_t tail_move_count = move_tail(sq, cur_tail);
+#ifdef BAM_IO_PROFILE
+                uint64_t doorbell_ns = 0;
+#endif
 
                 if (tail_move_count) {
                     uint32_t new_tail = cur_tail + tail_move_count;
@@ -359,6 +385,10 @@ uint16_t sq_enqueue(nvm_queue_t* sq, nvm_cmd_t* cmd, cuda::atomic<uint64_t, cuda
                         *cur_pc_tail = pc_tail->load(cuda::std::memory_order_acquire);
                     }
 //                    *(sq->db) = new_db;
+#ifdef BAM_IO_PROFILE
+                    if (probe && probe->records_publication(cur_tail, new_tail))
+                        doorbell_ns = bam_io_timestamp();
+#endif
 		    asm volatile ("st.mmio.relaxed.sys.global.u32 [%0], %1;" :: "l"(sq->db),"r"(new_db) : "memory");
 
                     //sq->tail_copy.store(new_tail, cuda::std::memory_order_release);
@@ -367,8 +397,16 @@ uint16_t sq_enqueue(nvm_queue_t* sq, nvm_cmd_t* cmd, cuda::atomic<uint64_t, cuda
                     //cont = false;
                 }
                 sq->tail_lock.store(UNLOCKED, cuda::std::memory_order_release);
+#ifdef BAM_IO_PROFILE
+                if (probe && tail_move_count)
+                    probe->record_doorbell(cur_tail + tail_move_count, tail_move_count, doorbell_ns);
+#endif
             }
         }
+#ifdef BAM_IO_PROFILE
+        if (sampled && new_cont)
+            ++probe->sample.sq_tail_lock_waits;
+#endif
         cont = sq->tail_mark[pos].val.load(cuda::std::memory_order_relaxed) == LOCKED;
         if (cont) {
 #if defined(__CUDACC__) && (__CUDA_ARCH__ >= 700 || !defined(__CUDA_ARCH__))
@@ -444,10 +482,20 @@ void sq_dequeue(nvm_queue_t* sq, uint16_t pos) {
  * @warning 命中时会写入两个输出参数，调用者须传有效指针。当前轮询没有请求超时退出。
  */
 inline __device__
-uint32_t cq_poll(nvm_queue_t* cq, uint16_t search_cid, uint32_t* loc_ = NULL, uint32_t* cq_head = NULL) {
+uint32_t cq_poll(nvm_queue_t* cq, uint16_t search_cid, uint32_t* loc_ = NULL, uint32_t* cq_head = NULL
+#ifdef BAM_IO_PROFILE
+                 , BamIoProbe* probe = nullptr
+#endif
+                 ) {
     uint64_t j = 0;
     uint32_t spins = 0;
     unsigned int ns = 8;
+#ifdef BAM_IO_PROFILE
+    const bool sampled = probe && probe->sampled;
+    const uint64_t poll_start_ns = sampled ? bam_io_timestamp() : 0;
+    uint64_t phase_misses = 0;
+    uint64_t other_cids = 0;
+#endif
     //uint64_t tid = threadIdx.x + blockIdx.x * blockDim.x;
     //printf("---tid: %llu\tcid: %llu\tcq_start: %llx\n", (unsigned long long) (threadIdx.x+blockIdx.x*blockDim.x), (unsigned long long) (search_cid), (uint64_t) cq->vaddr);
     while (true) {
@@ -461,6 +509,12 @@ uint32_t cq_poll(nvm_queue_t* cq, uint16_t search_cid, uint32_t* loc_ = NULL, ui
             uint32_t cpl_entry = ((nvm_cpl_t*)cq->vaddr)[loc].dword[3];
             uint32_t cid = (cpl_entry & 0x0000ffff);
             bool phase = (cpl_entry & 0x00010000) >> 16;
+#ifdef BAM_IO_PROFILE
+            if (sampled) {
+                phase_misses += (phase != search_phase);
+                other_cids += (phase == search_phase && cid != search_cid);
+            }
+#endif
 //             if (j % 10000000 == 0)
 
 /*                 printf("qs_log2: %llu\thead: %llu\tcur_head: %llu\tsearch_cid: %llu\tsearch_phase: %llu\tcq->loc: %p\tcq->qs: %llu\ti: %llu\tj: %llu\tcid: %llu\tphase:%llu\tmark: %llu\n",
@@ -477,6 +531,11 @@ uint32_t cq_poll(nvm_queue_t* cq, uint16_t search_cid, uint32_t* loc_ = NULL, ui
                     *cq_head = head;
                 if (loc_)
                     *loc_ = cur_head;
+#ifdef BAM_IO_PROFILE
+                if (sampled)
+                    probe->record_completion(bam_io_timestamp() - poll_start_ns,
+                                             phase_misses, other_cids, cpl_entry >> 17);
+#endif
                 return loc;
             }
             if (phase != search_phase)
