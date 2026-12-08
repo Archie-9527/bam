@@ -142,15 +142,23 @@ set (fio_output "${CMAKE_BINARY_DIR}/fio")
 
 
 # Set include directories
-include_directories ("${PROJECT_BINARY_DIR}/include" "${PROJECT_SOURCE_DIR}/include" "${PROJECT_SOURCE_DIR}/include/freestanding/include")
-find_path (cuda_cccl_include NAMES cuda/atomic
-    PATHS
-        "${CUDA_TOOLKIT_ROOT_DIR}/include/cccl"
-        "${CUDA_TOOLKIT_ROOT_DIR}/targets/${CMAKE_SYSTEM_PROCESSOR}-linux/include/cccl")
-if (cuda_cccl_include)
-    include_directories ("${cuda_cccl_include}")
-    message (STATUS "Using CUDA CCCL headers ${cuda_cccl_include}")
+include_directories ("${PROJECT_BINARY_DIR}/include" "${PROJECT_SOURCE_DIR}/include")
+# Use nvcc's toolkit for host C++ sources too. CUDA 13 moved CCCL into include/cccl.
+find_path (bam_cccl_include NAMES cuda/atomic
+    HINTS ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES}
+    PATH_SUFFIXES cccl
+    NO_DEFAULT_PATH NO_CACHE)
+if (NOT bam_cccl_include AND cuda_cccl_include)
+    set (bam_cccl_include "${cuda_cccl_include}")
 endif ()
+if (NOT EXISTS "${bam_cccl_include}/cuda/atomic" OR
+    NOT EXISTS "${bam_cccl_include}/cuda/std/atomic")
+    message (FATAL_ERROR
+        "CUDA CCCL atomic headers were not found in the toolkit for ${CMAKE_CUDA_COMPILER}. "
+        "Check the CUDA Toolkit installation or set -Dcuda_cccl_include=<CCCL include directory>.")
+endif ()
+include_directories (BEFORE "${bam_cccl_include}" ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+message (STATUS "Using CUDA CCCL headers ${bam_cccl_include}")
 if (sisci_include)
     include_directories ("${PROJECT_BINARY_DIR}/include" "${PROJECT_SOURCE_DIR}/include" "${sisci_include}" "${sisci_include}/dis")
 endif ()
@@ -160,7 +168,8 @@ endif ()
 CUDA_ADD_LIBRARY (libnvm ${libnvm_source} ${libnvm_linux_source}) # TODO: add check for OS
 target_include_directories (libnvm PRIVATE "${libnvm_root}")
 target_link_libraries(libnvm ${CUDA_LIBRARIES})
-target_compile_definitions(libnvm PRIVATE _CUDA __CUDA__)
+# CCCL uses Clang's __CUDA__ macro to detect CUDA compilation.
+target_compile_definitions(libnvm PRIVATE _CUDA)
 
 if (sisci_include AND sisci_lib AND NOT no_smartio)
     target_sources (libnvm PRIVATE ${libnvm_dis_source})
@@ -175,10 +184,6 @@ else ()
 endif ()
 
 
-
-if (CUDA_FOUND AND NOT no_cuda)
-    target_compile_definitions(libnvm PRIVATE _CUDA __CUDA__)
-endif ()
 
 # Set name of library
 #set_target_properties (libnvm PROPERTIES OUTPUT_NAME "${CMAKE_PROJECT_NAME}")
@@ -313,8 +318,8 @@ endmacro ()
 
 macro (make_sisci_benchmark target binary_name files)
     if (CUDA_FOUND AND NOT no_cuda AND sisci_include AND sisci_lib AND NOT (no_smartio OR no_smartio_benchmarks))
-        cuda_add_executable (${target} ${files} EXCLUDE_FROM_ALL OPTIONS ${GPU_ARCHS} -D__CUDA__ -D__DIS_CLUSTER__ -D_REENTRANT)
-        target_compile_definitions(${target} PRIVATE __DIS_CLUSTER__ __CUDA__ _REENTRANT)
+        cuda_add_executable (${target} ${files} EXCLUDE_FROM_ALL OPTIONS ${GPU_ARCHS} -D_CUDA -D__DIS_CLUSTER__ -D_REENTRANT)
+        target_compile_definitions(${target} PRIVATE __DIS_CLUSTER__ _CUDA _REENTRANT)
 
         add_dependencies (${target} libnvm)
         target_link_libraries (${target} libnvm ${sisci_lib})

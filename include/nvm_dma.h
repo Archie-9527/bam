@@ -141,7 +141,7 @@ int nvm_dis_dma_map_remote(nvm_dma_t** map,             // Mapping descriptor re
 
 
 
-#if ( !defined( __CUDA__ ) && !defined( __CUDACC__ ) ) && ( defined (__unix__) )
+#if defined(__unix__) && !defined(_CUDA) && !defined(__CUDA__) && !defined(__CUDACC__)
 /* 
  * Short-hand function for allocating a page aligned buffer and mapping it 
  * for the controller.
@@ -175,7 +175,7 @@ int nvm_dis_dma_map_host(nvm_dma_t** map, const nvm_ctrl_t* ctrl, void* vaddr, s
 #endif
 
 
-#if ( ( defined( __CUDA__ ) || defined( __CUDACC__ ) ) && defined( __DIS_CLUSTER__ ) )
+#if defined(__DIS_CLUSTER__) && (defined(_CUDA) || defined(__CUDA__) || defined(__CUDACC__))
 
 int nvm_dis_dma_map_device(nvm_dma_t** map, const nvm_ctrl_t* ctrl, void* devptr, size_t size);
 

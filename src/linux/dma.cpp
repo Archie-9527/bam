@@ -2,12 +2,6 @@
 #error "Must compile for Linux"
 #endif
 
-#ifdef _CUDA
-#ifndef __CUDA__
-#define __CUDA__
-#endif
-#endif
-
 /**
  * @file
  * @brief Linux libnvm 路径的主机与 GPU DMA 映射描述符。
