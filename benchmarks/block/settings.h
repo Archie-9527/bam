@@ -375,7 +375,7 @@ void Settings::parseArguments(int argc, char** argv)
         {'a', OptionPtr(new Option<uint32_t>(adapter, "number", "adapter", "DIS adapter number", "0"))},
         {'S', OptionPtr(new Option<uint32_t>(segmentId, "offset", "segment", "DIS segment identifier offset", "0"))},
 #else
-        //{'c', OptionPtr(new Option<const char*>(controllerPath, "path", "ctrl", "NVM controller device path"))},
+        {'c', OptionPtr(new Option<const char*>(controllerPath, "path", "ctrl", "libnvm device path for single-controller runs"))},
 #endif
         {'f', OptionPtr(new Option<const char*>(input, "path", "input", "Input dataset path used to write to NVMe SSD"))},
         {'g', OptionPtr(new Option<uint32_t>(cudaDevice, "number", "gpu", "specify CUDA device", "0"))},
@@ -465,6 +465,8 @@ void Settings::parseArguments(int argc, char** argv)
         throw string("Double buffered reading from block device is not supported");
     }
 */
+    if (controllerPath && (controllerPath[0] == '\0' || n_ctrls != 1))
+        throw string("--ctrl requires a nonempty device path and --n_ctrls=1");
     verifyCudaDevice(cudaDevice);
     //verifyNumberOfThreads(numThreads);
 

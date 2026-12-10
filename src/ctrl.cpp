@@ -5,9 +5,11 @@
 #include <nvm_types.h>
 #include <nvm_ctrl.h>
 #include <nvm_util.h>
+#include <inttypes.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <errno.h>
 #include <atomic>
@@ -187,8 +189,12 @@ int _nvm_ctrl_init(nvm_ctrl_t** handle, struct device* dev, const struct device_
 
     if ( ! (min_page_size <= host_page_size && host_page_size <= max_page_size) )
     {
+        fprintf(stderr,
+                "NVMe page size check failed: host=%zu bytes, CAP=0x%016" PRIx64
+                ", MPSMIN=%u, MPSMAX=%u\n",
+                page_size, *CAP(ctrl->mm_ptr),
+                static_cast<unsigned>(min_page_size), static_cast<unsigned>(max_page_size));
         remove_handle(container);
-        dprintf("System page size is incompatible with controller page size\n");
         return ERANGE;
     }
 

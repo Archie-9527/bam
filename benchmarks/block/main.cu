@@ -383,16 +383,16 @@ int main(int argc, char** argv) {
 
             close(fd_in);
         }
-        //Controller ctrl(settings.controllerPath, settings.nvmNamespace, settings.cudaDevice);
-        
         cuda_err_chk(cudaSetDevice(settings.cudaDevice));
         const char* faultExit = std::getenv("BAM_SWARMIO_FAULT_EXIT");
         const bool swarmioFaultExit = faultExit && std::strcmp(faultExit, "1") == 0;
+        const auto* defaultPaths = settings.ssdtype == 0 ? sam_ctrls_paths : intel_ctrls_paths;
         std::vector<Controller*> ctrls(settings.n_ctrls);
-        for (size_t i = 0 ; i < settings.n_ctrls; i++)
-            ctrls[i] = new Controller(settings.ssdtype == 0 ? sam_ctrls_paths[i] : intel_ctrls_paths[i],
-                                      settings.nvmNamespace, settings.cudaDevice, settings.queueDepth,
+        for (size_t i = 0; i < settings.n_ctrls; ++i) {
+            const char* path = settings.controllerPath ? settings.controllerPath : defaultPaths[i];
+            ctrls[i] = new Controller(path, settings.nvmNamespace, settings.cudaDevice, settings.queueDepth,
                                       settings.numQueues, swarmioFaultExit);
+        }
 
         //auto dma = createDma(ctrl.ctrl, NVM_PAGE_ALIGN(64*1024*10, 1UL << 16), settings.cudaDevice, settings.adapter, settings.segmentId);
 

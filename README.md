@@ -230,6 +230,11 @@ The benchmark exports three CSVs after the run:
 | `<prefix>-doorbells.csv` | Full-run per-SQ histogram of SQEs published per SQ doorbell. |
 | `<prefix>-run.csv` | Launch shape, actual QP count, logical and extra READ counts, and physical SQE and SQ doorbell totals. |
 
+A single-controller run opens `/dev/libnvm0` by default. Use
+`--n_ctrls=1 --ctrl=/dev/libnvmN` to select a different device. Check
+`/sys/class/misc/libnvmN/device` to match the character device to its PCI address
+before running the benchmark, which resets the selected controller.
+
 `--io_profile_skip` sets the starting SQ ticket of the timing window per
 queue (default 0), `--io_profile_tickets` sets its length (default 8192),
 and `--io_profile_stride` samples one ticket per group of that size
