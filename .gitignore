@@ -32,6 +32,7 @@ modules.order
 
 # Ignore build directory
 build/*
+build-*/*
 
 # Ignore cscope files
 cscope.out
@@ -45,3 +46,5 @@ Debug/
 
 # Ignore etc
 .vscode/
+
+results/
