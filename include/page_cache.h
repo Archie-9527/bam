@@ -2097,7 +2097,11 @@ inline __device__ void enqueue_second(page_cache_d_t* pc, QueuePair* qp, const u
                 pc->q_head->store(cur_pc_tail, cuda::std::memory_order_release);
                 pc->q_lock->store(0, cuda::std::memory_order_release);
                 pc->extra_reads->fetch_add(1, cuda::std::memory_order_relaxed);
-                cq_dequeue(&qp->cq, cq_pos, &qp->sq, head, head_);
+                cq_dequeue(&qp->cq, cq_pos, &qp->sq, head, head_
+#ifdef BAM_IO_PROFILE
+                           , probe
+#endif
+                           );
 
 
 
@@ -2169,7 +2173,11 @@ inline __device__ void read_data(page_cache_d_t* pc, QueuePair* qp, const uint64
     pc_prev_head = pc->q_head->load(cuda::std::memory_order_relaxed);
     pc_pos = pc->q_tail->fetch_add(1, cuda::std::memory_order_acq_rel);
 
-    cq_dequeue(&qp->cq, cq_pos, &qp->sq, head, head_);
+    cq_dequeue(&qp->cq, cq_pos, &qp->sq, head, head_
+#ifdef BAM_IO_PROFILE
+               , probe
+#endif
+               );
     //sq_dequeue(&qp->sq, sq_pos);
 
 

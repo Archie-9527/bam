@@ -464,7 +464,7 @@ int main(int argc, char** argv) {
 
 #ifdef BAM_IO_PROFILE
         BlockIoProfile profile(ctrls, settings.cudaDevice, settings.ioProfileSkip,
-                               settings.ioProfileTickets, settings.ioProfileStride);
+                               settings.ioProfileTickets, settings.ioProfileStride, settings.ioProfileMmio);
 #elif defined(LATENCY_BREAKDOWN)
         uint64_t n_total_reqs = n_submitters * settings.numReqs;
         ulonglong4* clks;

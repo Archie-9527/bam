@@ -14,6 +14,7 @@ class BlockIoProfile {
     struct Queue {
         size_t controller;
         uint16_t qid;
+        uint16_t cqid;
         uint32_t depth;
         uint64_t histogram_offset;
     };
@@ -21,6 +22,7 @@ class BlockIoProfile {
     std::vector<Queue> queues;
     uint64_t histogram_size = 0;
     BufferPtr samples, publish_times, doorbells, histogram_offsets, controller_offsets, gpu_view;
+    BufferPtr sq_mmio, cq_mmio;
     BamIoProfileView view{};
 
     template <typename T>
@@ -51,17 +53,41 @@ class BlockIoProfile {
         return out;
     }
 
+    void write_doorbell_latency(std::ofstream& out, const BamIoDoorbellSample* device_samples,
+                                bool submission) const
+    {
+        const auto records = read_buffer(device_samples, queues.size() * view.ticket_count);
+        const uint32_t limit = view.first_ticket + view.ticket_count;
+        for (size_t q = 0; q < queues.size(); ++q) {
+            const Queue& queue = queues[q];
+            for (uint32_t i = 0; i < view.ticket_count; ++i) {
+                const auto& sample = records[q * view.ticket_count + i];
+                const auto& timing = sample.timing;
+                if (timing.before_ns == 0)
+                    continue;
+                if (sample.first >= sample.end || sample.first >= limit || sample.end <= view.first_ticket ||
+                    timing.after_ns < timing.before_ns)
+                    throw std::runtime_error("Invalid I/O profile doorbell sample");
+                out << queue.controller << ',' << (submission ? queue.qid : queue.cqid)
+                    << ',' << (submission ? "SQ" : "CQ") << ',' << sample.first << ',' << sample.end
+                    << ',' << sample.end - sample.first << ',' << timing.before_ns << ',' << timing.after_ns
+                    << ',' << timing.after_ns - timing.before_ns << '\n';
+            }
+        }
+    }
+
 public:
     BlockIoProfile(const std::vector<Controller*>& ctrls, uint32_t gpu,
-                   uint32_t first_ticket, uint32_t ticket_count, uint32_t stride)
+                   uint32_t first_ticket, uint32_t ticket_count, uint32_t stride, bool time_mmio)
     {
         std::vector<uint32_t> ctrl_offsets;
         std::vector<uint64_t> hist_offsets;
         for (size_t i = 0; i < ctrls.size(); ++i) {
             ctrl_offsets.push_back(queues.size());
             for (size_t q = 0; q < ctrls[i]->n_qps; ++q) {
-                const auto& sq = ctrls[i]->h_qps[q]->sq;
-                queues.push_back({i, sq.no, sq.qs, histogram_size});
+                const auto& qp = *ctrls[i]->h_qps[q];
+                const auto& sq = qp.sq;
+                queues.push_back({i, sq.no, qp.cq.no, sq.qs, histogram_size});
                 hist_offsets.push_back(histogram_size);
                 histogram_size += uint64_t{sq.qs} + 1;
             }
@@ -85,6 +111,12 @@ public:
         view.samples = static_cast<BamIoSample*>(samples.get());
         view.publish_ns = static_cast<uint64_t*>(publish_times.get());
         view.doorbell_counts = static_cast<unsigned long long*>(doorbells.get());
+        if (time_mmio) {
+            sq_mmio = allocate<BamIoDoorbellSample>(queues.size() * ticket_count, gpu);
+            cq_mmio = allocate<BamIoDoorbellSample>(queues.size() * ticket_count, gpu);
+            view.sq_mmio = static_cast<BamIoDoorbellSample*>(sq_mmio.get());
+            view.cq_mmio = static_cast<BamIoDoorbellSample*>(cq_mmio.get());
+        }
         view.histogram_offsets = static_cast<const uint64_t*>(histogram_offsets.get());
         view.controller_offsets = static_cast<const uint32_t*>(controller_offsets.get());
         gpu_view = allocate<BamIoProfileView>(1, gpu);
@@ -168,6 +200,15 @@ public:
         }
         req_out.close();
         db_out.close();
+
+        if (view.sq_mmio) {
+            auto latency_out = output_csv(prefix + "-doorbell-latency.csv");
+            latency_out << "controller,qid,queue_type,first_index,end_index,entries_per_doorbell,"
+                           "mmio_start_ns,mmio_end_ns,mmio_write_ns\n";
+            write_doorbell_latency(latency_out, view.sq_mmio, true);
+            write_doorbell_latency(latency_out, view.cq_mmio, false);
+            latency_out.close();
+        }
 
         auto run_out = output_csv(prefix + "-run.csv");
         run_out << "threads,block_size,block_leader,io_bytes,qps,logical_reads,extra_reads,"

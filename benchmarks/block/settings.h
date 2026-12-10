@@ -61,6 +61,7 @@ struct Settings
     uint64_t        ioProfileStride;
     uint64_t        ioProfileSkip;
     uint64_t        ioProfileTickets;
+    bool            ioProfileMmio;
 #endif
     Settings();
     void parseArguments(int argc, char** argv);
@@ -403,6 +404,7 @@ void Settings::parseArguments(int argc, char** argv)
         {257, OptionPtr(new Range(ioProfileStride, 1, UINT32_MAX, "io_profile_stride", "Sample one request per this many SQ tickets", "64"))},
         {258, OptionPtr(new Range(ioProfileSkip, 0, UINT32_MAX, "io_profile_skip", "Skip this many SQ tickets per queue for timing samples", "0"))},
         {259, OptionPtr(new Range(ioProfileTickets, 1, UINT32_MAX, "io_profile_tickets", "Number of SQ tickets per queue in the timing window", "8192"))},
+        {260, OptionPtr(new Option<bool>(ioProfileMmio, "bool", "io_profile_mmio", "Time SQ and CQ doorbell MMIO writes in the profiling window", "false"))},
 #endif
     };
 
@@ -507,6 +509,7 @@ Settings::Settings()
     ioProfileStride = 64;
     ioProfileSkip = 0;
     ioProfileTickets = 8192;
+    ioProfileMmio = false;
 #endif
 }
 

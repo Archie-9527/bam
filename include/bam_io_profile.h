@@ -17,10 +17,23 @@ struct BamIoSample {
     bool completed;
 };
 
+struct BamIoMmioTiming {
+    uint64_t before_ns;
+    uint64_t after_ns;
+};
+
+struct BamIoDoorbellSample {
+    BamIoMmioTiming timing;
+    uint32_t first;
+    uint32_t end;
+};
+
 struct BamIoProfileView {
     BamIoSample* samples;
     uint64_t* publish_ns;
     unsigned long long* doorbell_counts;
+    BamIoDoorbellSample* sq_mmio;
+    BamIoDoorbellSample* cq_mmio;
     const uint64_t* histogram_offsets;
     const uint32_t* controller_offsets;
     uint32_t first_ticket;
@@ -38,6 +51,28 @@ inline __device__ uint64_t bam_io_timestamp()
 #else
     return 0;
 #endif
+}
+
+inline __device__ BamIoMmioTiming bam_io_timed_doorbell(volatile uint32_t* db, uint32_t value)
+{
+    BamIoMmioTiming timing{};
+#ifdef __CUDA_ARCH__
+    // Time the issuer's instruction interval without fencing the posted write.
+    asm volatile("{\n\t"
+                 ".reg .u64 before, after;\n\t"
+                 "mov.u64 before, %%globaltimer;\n\t"
+                 "st.mmio.relaxed.sys.global.u32 [%2], %3;\n\t"
+                 "mov.u64 after, %%globaltimer;\n\t"
+                 "mov.u64 %0, before;\n\t"
+                 "mov.u64 %1, after;\n\t"
+                 "}"
+                 : "=l"(timing.before_ns), "=l"(timing.after_ns)
+                 : "l"(db), "r"(value) : "memory");
+#else
+    (void)db;
+    (void)value;
+#endif
+    return timing;
 }
 
 struct BamIoProbe {
@@ -72,16 +107,30 @@ struct BamIoProbe {
         return first < view->first_ticket + view->ticket_count && end > view->first_ticket;
     }
 
-    inline __device__ void record_doorbell(uint32_t end, uint32_t count, uint64_t timestamp) const
+    inline __device__ uint64_t doorbell_index(uint32_t end) const
+    {
+        const uint32_t limit = view->first_ticket + view->ticket_count;
+        const uint32_t last = (end < limit ? end : limit) - 1;
+        // Index by the last entry in the window, but preserve the full batch in the sample.
+        return uint64_t{queue_index} * view->ticket_count + (last - view->first_ticket);
+    }
+
+    inline __device__ void record_sq_doorbell(uint32_t end, uint32_t count, uint64_t timestamp,
+                                               BamIoMmioTiming timing) const
     {
         atomicAdd(&view->doorbell_counts[view->histogram_offsets[queue_index] + count], 1ULL);
         if (timestamp != 0) {
-            const uint32_t limit = view->first_ticket + view->ticket_count;
-            const uint32_t last = (end < limit ? end : limit) - 1;
-            // The last ticket encodes the boundary of the published batch.
-            const uint64_t base = uint64_t{queue_index} * view->ticket_count;
-            view->publish_ns[base + last - view->first_ticket] = timestamp;
+            const uint64_t index = doorbell_index(end);
+            view->publish_ns[index] = timestamp;
+            if (timing.before_ns != 0)
+                view->sq_mmio[index] = {timing, end - count, end};
         }
+    }
+
+    inline __device__ void record_cq_doorbell(uint32_t first, uint32_t end,
+                                               BamIoMmioTiming timing) const
+    {
+        view->cq_mmio[doorbell_index(end)] = {timing, first, end};
     }
 
     inline __device__ void record_completion(uint64_t poll_ns, uint64_t phase_misses,

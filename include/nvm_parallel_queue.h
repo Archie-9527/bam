@@ -376,6 +376,7 @@ uint16_t sq_enqueue(nvm_queue_t* sq, nvm_cmd_t* cmd, cuda::atomic<uint64_t, cuda
                 uint32_t tail_move_count = move_tail(sq, cur_tail);
 #ifdef BAM_IO_PROFILE
                 uint64_t doorbell_ns = 0;
+                BamIoMmioTiming mmio{};
 #endif
 
                 if (tail_move_count) {
@@ -386,10 +387,18 @@ uint16_t sq_enqueue(nvm_queue_t* sq, nvm_cmd_t* cmd, cuda::atomic<uint64_t, cuda
                     }
 //                    *(sq->db) = new_db;
 #ifdef BAM_IO_PROFILE
-                    if (probe && probe->records_publication(cur_tail, new_tail))
-                        doorbell_ns = bam_io_timestamp();
+                    const bool in_window = probe && probe->records_publication(cur_tail, new_tail);
+                    if (in_window && probe->view->sq_mmio) {
+                        mmio = bam_io_timed_doorbell(sq->db, new_db);
+                        doorbell_ns = mmio.before_ns;
+                    } else {
+                        if (in_window)
+                            doorbell_ns = bam_io_timestamp();
 #endif
-		    asm volatile ("st.mmio.relaxed.sys.global.u32 [%0], %1;" :: "l"(sq->db),"r"(new_db) : "memory");
+                        asm volatile ("st.mmio.relaxed.sys.global.u32 [%0], %1;" :: "l"(sq->db),"r"(new_db) : "memory");
+#ifdef BAM_IO_PROFILE
+                    }
+#endif
 
                     //sq->tail_copy.store(new_tail, cuda::std::memory_order_release);
 //	            printf("wrote SQ_db: %llu\tcur_tail: %llu\tmove_count: %llu\tsq_tail: %llu\tsq_head: %llu\n", (unsigned long long) new_db, (unsigned long long) cur_tail, (unsigned long long) tail_move_count, (unsigned long long) (new_tail),  (unsigned long long)(sq->head.load(cuda::std::memory_order_acquire)));
@@ -399,7 +408,7 @@ uint16_t sq_enqueue(nvm_queue_t* sq, nvm_cmd_t* cmd, cuda::atomic<uint64_t, cuda
                 sq->tail_lock.store(UNLOCKED, cuda::std::memory_order_release);
 #ifdef BAM_IO_PROFILE
                 if (probe && tail_move_count)
-                    probe->record_doorbell(cur_tail + tail_move_count, tail_move_count, doorbell_ns);
+                    probe->record_sq_doorbell(cur_tail + tail_move_count, tail_move_count, doorbell_ns, mmio);
 #endif
             }
         }
@@ -559,9 +568,14 @@ uint32_t cq_poll(nvm_queue_t* cq, uint16_t search_cid, uint32_t* loc_ = NULL, ui
  * @param[in,out] sq 用 CQE 的 SQ head 信息更新的提交队列。
  * @param loc_ cq_poll 返回的完成项逻辑位置。
  * @param cur_head_ cq_poll 匹配时观察到的 CQ head。
+ * @param probe 可选插桩上下文，用于记录 CQ doorbell 写入耗时。
  */
 inline __device__
-void cq_dequeue(nvm_queue_t* cq, uint16_t pos, nvm_queue_t* sq, uint32_t loc_ = 0, uint32_t cur_head_ = 0) {
+void cq_dequeue(nvm_queue_t* cq, uint16_t pos, nvm_queue_t* sq, uint32_t loc_ = 0, uint32_t cur_head_ = 0
+#ifdef BAM_IO_PROFILE
+                , const BamIoProbe* probe = nullptr
+#endif
+                ) {
     cq->tail.fetch_add(1, cuda::std::memory_order_acq_rel);
 
     unsigned int ns = 8;
@@ -613,6 +627,9 @@ void cq_dequeue(nvm_queue_t* cq, uint16_t pos, nvm_queue_t* sq, uint32_t loc_ = 
                 uint32_t cur_head = cq->head.load(cuda::std::memory_order_relaxed);;
 
                 uint32_t head_move_count = move_head_cq(cq, cur_head, sq);
+#ifdef BAM_IO_PROFILE
+                BamIoMmioTiming mmio{};
+#endif
                 //printf("cq head_move_count: %llu\n", (unsigned long long) head_move_count);
 
                 if (head_move_count) {
@@ -621,7 +638,12 @@ void cq_dequeue(nvm_queue_t* cq, uint16_t pos, nvm_queue_t* sq, uint32_t loc_ = 
                     uint32_t new_db = (new_head) & (cq->qs_minus_1);
 
                     //*(cq->db) = new_db;
-                    asm volatile ("st.mmio.relaxed.sys.global.u32 [%0], %1;" :: "l"(cq->db),"r"(new_db) : "memory");
+#ifdef BAM_IO_PROFILE
+                    if (probe && probe->view->cq_mmio && probe->records_publication(cur_head, new_head))
+                        mmio = bam_io_timed_doorbell(cq->db, new_db);
+                    else
+#endif
+                        asm volatile ("st.mmio.relaxed.sys.global.u32 [%0], %1;" :: "l"(cq->db),"r"(new_db) : "memory");
 
 		    //cq->head_copy.store(new_head, cuda::std::memory_order_release);
 //                    printf("wrote CQ_db: %llu\tcur_head: %llu\tmove_count: %llu\tcq_head: %llu\tcq_tail: %llu\n", (unsigned long long) new_db, (unsigned long long) cur_head, (unsigned long long) head_move_count, (unsigned long long) (new_head),  (unsigned long long)(cq->tail.load(cuda::std::memory_order_acquire)));
@@ -631,6 +653,10 @@ void cq_dequeue(nvm_queue_t* cq, uint16_t pos, nvm_queue_t* sq, uint32_t loc_ = 
                     //cont = false;
                 }
                 cq->head_lock.store(UNLOCKED, cuda::std::memory_order_release);
+#ifdef BAM_IO_PROFILE
+                if (mmio.before_ns != 0)
+                    probe->record_cq_doorbell(cur_head, cur_head + head_move_count, mmio);
+#endif
             }
             cont = cq->head_mark[pos].val.load(cuda::std::memory_order_relaxed) == LOCKED;
             if (cont) {

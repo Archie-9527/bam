@@ -237,6 +237,19 @@ and `--io_profile_stride` samples one ticket per group of that size
 duration includes device wait time. Counts reflect software CQE checks and
 GPU-issued SQ doorbell stores. Use the `OFF` build for throughput measurements.
 
+Add `--io_profile_mmio=true` to also write `<prefix>-doorbell-latency.csv`.
+Each row records one actual SQ or CQ doorbell write, its queue and the full
+batch of SQEs published or CQ slots returned. The file includes writes whose
+logical queue interval overlaps the per-queue `--io_profile_skip` and
+`--io_profile_tickets` window. SQ intervals use tickets and CQ intervals use
+the logical CQ head. `first_index` is inclusive and `end_index` is exclusive.
+The request sampling stride only applies to `-requests.csv`.
+
+`mmio_write_ns` is the elapsed GPU time between the timestamps surrounding
+the MMIO instruction on the issuing thread. A PCIe posted write can reach the
+controller after the second timestamp. `sq_publish_wait_ns` still ends at the
+timestamp before the SQ doorbell write.
+
 
 
 # Example Applications
