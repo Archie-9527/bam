@@ -319,6 +319,7 @@ struct Options {
     uint32_t nsid = 1;
     uint32_t qps = 1;
     uint32_t queue_depth = 16;
+    uint32_t window = 0;
     uint32_t requests = 256;
     uint32_t pages = 16;
     uint32_t cq_blocks = 1;
@@ -331,6 +332,7 @@ void usage()
     std::cout << "nvm-async-io-bench --device /dev/libnvm0 [options]\n"
               << "  --mode queue|saturation|verify   default: queue\n"
               << "  --gpu N --nsid N --qps N --queue-depth N --requests N\n"
+              << "  --window N                      limit in-flight requests per QP / DMA slots\n"
               << "  --cq-blocks 1|2 --lba N --pages N --timeout-seconds N\n"
               << "  --reference FILE                required in verify mode\n"
               << "  --inject-error                  queue mode only\n"
@@ -386,6 +388,8 @@ Options parse(int argc, char** argv)
             opts.qps = number(value, option, 1, 256);
         else if (option == "--queue-depth")
             opts.queue_depth = number(value, option, 4, 4096);
+        else if (option == "--window")
+            opts.window = number(value, option, 1, 4096);
         else if (option == "--requests")
             opts.requests = number(value, option, 1, UINT32_MAX / 4u);
         else if (option == "--cq-blocks")
@@ -571,11 +575,18 @@ bool run(const Options& opts)
         throw std::runtime_error("The benchmark requires cooperative kernel launch");
 
     // The watchdog depends on SwarmIO holding CSTS.RDY until DMA is drained.
+    std::cout << "stage=queue_setup requested_qps=" << opts.qps
+              << " requested_depth=" << opts.queue_depth << std::endl;
     Controller ctrl(opts.device.c_str(), opts.nsid, opts.gpu, opts.queue_depth, opts.qps, true);
     if (!ctrl.n_qps)
         throw std::runtime_error("The controller created no queue pairs");
-    if (!ctrl.blk_size || page_bytes % ctrl.blk_size || ctrl.page_size % page_bytes || ctrl.ns.metadata_size)
-        throw std::runtime_error("Requires metadata-free 4 KiB reads that fit within one controller page");
+    if (!ctrl.blk_size || page_bytes % ctrl.blk_size || !ctrl.page_size ||
+        ctrl.page_size % page_bytes || ctrl.ns.metadata_size) {
+        throw std::runtime_error("Requires metadata-free 4 KiB reads that fit within one controller page"
+                                 " (lba_bytes=" + std::to_string(ctrl.blk_size) +
+                                 " controller_page_bytes=" + std::to_string(ctrl.page_size) +
+                                 " metadata_bytes=" + std::to_string(ctrl.ns.metadata_size) + ")");
+    }
     const uint32_t blocks_per_page = page_bytes / ctrl.blk_size;
     if (opts.lba >= ctrl.ns.size || uint64_t(opts.pages) * blocks_per_page > ctrl.ns.size - opts.lba)
         throw std::runtime_error("Read region exceeds the namespace");
@@ -590,7 +601,10 @@ bool run(const Options& opts)
             throw std::runtime_error("All QPs must use the same SQ and CQ depths");
     }
 
-    const uint32_t window = std::min(sq_depth - 2, cq_depth - 1);
+    const uint32_t max_window = std::min(sq_depth - 2, cq_depth - 1);
+    if (opts.window > max_window)
+        throw std::runtime_error("--window exceeds the actual queue limit of " + std::to_string(max_window));
+    const uint32_t window = opts.window ? opts.window : max_window;
     if (opts.mode == Mode::saturation && opts.requests < window)
         throw std::runtime_error("Saturation mode requires at least window requests per QP");
     if (opts.mode == Mode::verify && opts.requests <= window)
@@ -607,7 +621,16 @@ bool run(const Options& opts)
 
     const size_t slot_count = static_cast<size_t>(ctrl.n_qps) * window;
     const size_t data_bytes = slot_count * page_bytes;
-    auto dma = createDma(ctrl.ctrl, NVM_PAGE_ALIGN(data_bytes, 1UL << 16), opts.gpu);
+    constexpr size_t mapping_granularity = 1UL << 16;
+    const size_t payload_dma_bytes = NVM_PAGE_ALIGN(data_bytes, mapping_granularity);
+    const size_t queue_dma_bytes = static_cast<size_t>(ctrl.n_qps) *
+        (NVM_PAGE_ALIGN(sq_depth * sizeof(nvm_cmd_t), mapping_granularity) +
+         NVM_PAGE_ALIGN(cq_depth * sizeof(nvm_cpl_t), mapping_granularity));
+    std::cout << "stage=payload_map actual_qps=" << ctrl.n_qps << " sq_depth=" << sq_depth
+              << " cq_depth=" << cq_depth << " window=" << window << " max_window=" << max_window
+              << " queue_dma_bytes=" << queue_dma_bytes << " payload_dma_bytes=" << payload_dma_bytes
+              << std::endl;
+    auto dma = createDma(ctrl.ctrl, payload_dma_bytes, opts.gpu);
     if (!dma->page_size || dma->page_size % page_bytes || dma->n_ioaddrs < (data_bytes - 1) / dma->page_size + 1)
         throw std::runtime_error("The DMA mapping cannot cover all benchmark slots");
     std::vector<uint64_t> addresses(slot_count);
