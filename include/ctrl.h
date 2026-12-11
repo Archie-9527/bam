@@ -187,9 +187,9 @@ inline Controller::Controller(const char* path, uint32_t ns_id, uint32_t cudaDev
     }
 
     // Get controller reference
-    size_t page_size = sysconf(_SC_PAGESIZE); /**< 用于对齐 BAR 映射长度的系统页大小。 */
+    const size_t host_page_size = sysconf(_SC_PAGESIZE); /**< 用于对齐 BAR 映射长度的系统页大小。 */
     /// BAR 头部占 4096 B，每个队列对的两个 doorbell 共占 8 B，映射长度向上按页对齐。
-    size_t mm_size = ((0x1000 + (numQueues + 1) * 8) + page_size - 1) & ~(page_size - 1);
+    size_t mm_size = ((0x1000 + (numQueues + 1) * 8) + host_page_size - 1) & ~(host_page_size - 1);
     int status = nvm_ctrl_init(&ctrl, fd, mm_size);
     if (!nvm_ok(status))
     {
@@ -206,7 +206,7 @@ inline Controller::Controller(const char* path, uint32_t ns_id, uint32_t cudaDev
         throw error(string("Unexpected error while mapping IO memory (cudaHostRegister): ") + cudaGetErrorString(err));
     }
     queue_counter = 0;
-    page_size = ctrl->page_size;
+    this->page_size = ctrl->page_size;
     blk_size = this->ns.lba_data_size;
     blk_size_log = std::log2(blk_size);
     reserveQueues(MAX_QUEUES,MAX_QUEUES);
