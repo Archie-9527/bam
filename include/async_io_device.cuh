@@ -647,7 +647,7 @@ __device__ inline void DeviceReader::run_cq(uint32_t q) const
     auto& queue = queues_[q];
     unsigned polls = 0;
     while (true) {
-        if ((++polls & 255u) == 0 && controller_has_drained(qps_[q])) {
+        if ((++polls & 4095u) == 0 && controller_has_drained(qps_[q])) {
             stop_accepting();
             Atomic<uint32_t>(control_->device_drained).store(1, memory_order_release);
         }
