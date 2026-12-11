@@ -351,6 +351,7 @@ void usage()
               << "  --cq-blocks 1|2 --lba N --pages N --timeout-seconds N\n"
               << "  --reference FILE                required in verify and page-verify modes\n"
               << "  --sq-mode direct|dedicated --sq-batch N --sq-wait-us N  (page modes)\n"
+              << "  --extra-batch N --extra-wait-us N   follow-up READ limits per QP (page modes, defaults: 1 and 4)\n"
               << "  --cache-slots N --cache-ways N --request-slots N        (page modes)\n"
               << "  --inject-error                  queue mode only\n"
               << "  Defaults: gpu=0 nsid=1 qps=1 queue-depth=16 requests=256 per QP or application lane\n"
@@ -443,6 +444,10 @@ Options parse(int argc, char** argv)
             opts.reader.sq_batch = number(value, option, 1, 65535);
         else if (option == "--sq-wait-us")
             opts.reader.sq_wait_ns = number(value, option, 1, 1000000) * 1000;
+        else if (option == "--extra-batch")
+            opts.reader.extra_batch = number(value, option, 1, bam_async::max_extra_batch);
+        else if (option == "--extra-wait-us")
+            opts.reader.extra_wait_ns = number(value, option, 1, 1000000) * 1000;
         else if (option == "--cache-slots")
             opts.reader.cache_slots = number(value, option, 1, 65536);
         else if (option == "--cache-ways")
@@ -460,6 +465,8 @@ Options parse(int argc, char** argv)
         throw std::runtime_error("--reference is required and only accepted in verify and page-verify modes");
     if (opts.inject_error && opts.mode != Mode::queue)
         throw std::runtime_error("--inject-error is available only in queue mode");
+    if (!page_mode(opts.mode) && (opts.reader.extra_batch != 1 || opts.reader.extra_wait_ns != 4000))
+        throw std::runtime_error("Follow-up READ batching is available only in page modes");
     if (opts.mode == Mode::throughput) {
 #ifdef BAM_IO_PROFILE
         throw std::runtime_error("Throughput mode requires a BAM_IO_PROFILE=OFF build");
@@ -726,6 +733,7 @@ bool run_page_benchmark(Controller& ctrl, const cudaDeviceProp& props, const Opt
               << " cache_slots=" << opts.reader.cache_slots << " cache_ways=" << opts.reader.cache_ways
               << " request_slots=" << opts.reader.request_count << " pages=" << opts.pages
               << " sq_batch=" << opts.reader.sq_batch << " sq_wait_ns=" << opts.reader.sq_wait_ns
+              << " extra_batch=" << opts.reader.extra_batch << " extra_wait_ns=" << opts.reader.extra_wait_ns
               << std::endl;
 
     std::signal(SIGINT, request_stop);
@@ -755,6 +763,8 @@ bool run_page_benchmark(Controller& ctrl, const cudaDeviceProp& props, const Opt
         total.mismatches += worker.mismatches;
     }
     uint64_t main = 0, extra = 0, published = 0, reclaimed = 0, sq_db = 0, cq_db = 0;
+    uint64_t extra_covered = 0;
+    uint32_t max_extra_covered = 0;
     uint64_t errors = 0, peak_live = 0, active_qps = 0;
     bool drained = true;
 #ifdef BAM_IO_PROFILE
@@ -764,6 +774,8 @@ bool run_page_benchmark(Controller& ctrl, const cudaDeviceProp& props, const Opt
         active_qps += q.main_cqes != 0;
         main += q.main_cqes;
         extra += q.extra_cqes;
+        extra_covered += q.extra_covered;
+        max_extra_covered = std::max(max_extra_covered, q.max_extra_covered);
         published += q.sq_published;
         reclaimed += q.sq_slots_reclaimed;
         sq_db += q.sq_doorbells;
@@ -781,7 +793,9 @@ bool run_page_benchmark(Controller& ctrl, const cudaDeviceProp& props, const Opt
     }
     const uint64_t merged = total.pending >= main ? total.pending - main : 0;
     const bool cold = !throughput || (!total.hits && !merged && main == total.completed);
-    const bool ok = drained && main && main == extra && main <= total.pending &&
+    const bool covered = extra && extra <= main && extra_covered == main &&
+                         max_extra_covered <= opts.reader.extra_batch && main <= extra * max_extra_covered;
+    const bool ok = drained && covered && main <= total.pending &&
                     total.completed == uint64_t(workers) * opts.requests &&
                     total.hits + total.pending == total.completed && !total.failures && !total.mismatches &&
                     !audit.live_requests && !audit.slot_references && !audit.held_cids &&
@@ -789,7 +803,8 @@ bool run_page_benchmark(Controller& ctrl, const cudaDeviceProp& props, const Opt
     std::cout << "completed=" << total.completed << " hits=" << total.hits << " merged=" << merged
               << " busy=" << total.busy << " app_queries=" << total.queries << " failed=" << total.failures
               << " mismatches=" << total.mismatches << '\n'
-              << "main=" << main << " extra=" << extra << " cqe=" << main + extra
+              << "main=" << main << " extra=" << extra << " extra_covered=" << extra_covered
+              << " max_extra_covered=" << max_extra_covered << " cqe=" << main + extra
               << " sq_published=" << published << " sq_reclaimed=" << reclaimed
               << " sq_doorbells=" << sq_db << " cq_doorbells=" << cq_db
               << " max_cids_per_qp=" << peak_live << " active_qps=" << active_qps << '\n'

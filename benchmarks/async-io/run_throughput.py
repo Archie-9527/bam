@@ -68,6 +68,8 @@ def parse_args(argv=None):
     parser.add_argument("--sq-mode", choices=("direct", "dedicated"), default="dedicated")
     parser.add_argument("--sq-batch", type=positive, default=32)
     parser.add_argument("--sq-wait-us", type=positive, default=4)
+    parser.add_argument("--extra-batch", type=positive, default=1, help="max main READs per follow-up on each QP")
+    parser.add_argument("--extra-wait-us", type=positive, default=4, help="wait limit for a partial follow-up batch")
     parser.add_argument("--timeout-seconds", type=positive, default=600)
     parser.add_argument("--dry-run", action="store_true", help="print the matrix without accessing devices")
     args = parser.parse_args(argv)
@@ -93,6 +95,8 @@ def parse_args(argv=None):
             or args.cache_slots % args.cache_ways or args.request_slots > 1048576
             or args.sq_batch > 65535 or args.sq_wait_us > 1000000 or args.timeout_seconds > 86400):
         parser.error("invalid benchmark resource configuration")
+    if args.extra_batch > 64 or args.extra_wait_us > 1000000:
+        parser.error("follow-up batch must be in [1, 64] and wait in [1, 1000000] us")
     args.pages_by_size = {size: 1 << (ops - 1).bit_length() for size, ops in args.ops_by_size.items()}
     return args
 
@@ -126,7 +130,8 @@ def command(args, size, qps, qd, threads):
         "threads": threads, "block-threads": args.block_threads, "requests": args.ops_by_size[size] // threads,
         "window": args.window, "cache-slots": args.cache_slots, "cache-ways": args.cache_ways,
         "request-slots": args.request_slots, "sq-mode": args.sq_mode, "sq-batch": args.sq_batch,
-        "sq-wait-us": args.sq_wait_us, "timeout-seconds": args.timeout_seconds,
+        "sq-wait-us": args.sq_wait_us, "extra-batch": args.extra_batch, "extra-wait-us": args.extra_wait_us,
+        "timeout-seconds": args.timeout_seconds,
     }
     cmd = [str(args.binary.resolve())]
     for key, value in options.items():
@@ -134,17 +139,23 @@ def command(args, size, qps, qd, threads):
     return cmd
 
 
-def rows_from_log(text, size, qps, qd, threads, ops, pages):
+def rows_from_log(text, size, qps, qd, threads, ops, pages, extra_batch, extra_wait_us):
     keys = ("mode=", "completed=", "main=", "held_cids=", "kernel_us=")
     values = dict(token.split("=", 1) for line in text.splitlines() if line.startswith(keys)
                   for token in line.split() if "=" in token)
     if "PASS" not in text.splitlines() or values.get("mode") != "throughput":
         raise ValueError("missing throughput PASS")
+    extra = int(values["extra"])
+    max_covered = int(values["max_extra_covered"])
+    if not 1 <= max_covered <= extra_batch or not extra <= ops <= extra * max_covered:
+        raise ValueError("invalid follow-up READ count or batch coverage")
+    physical_ops = ops + extra
     expected = {
         "io_bytes": size, "actual_qps": qps, "sq_depth": qd, "cq_depth": qd, "app_threads": threads,
         "pages": pages, "requests_per_worker": ops // threads,
-        "completed": ops, "main": ops, "extra": ops, "cqe": 2 * ops,
-        "sq_published": 2 * ops, "sq_reclaimed": 2 * ops,
+        "extra_batch": extra_batch, "extra_wait_ns": extra_wait_us * 1000,
+        "completed": ops, "main": ops, "extra_covered": ops, "cqe": physical_ops,
+        "sq_published": physical_ops, "sq_reclaimed": physical_ops,
         "hits": 0, "merged": 0, "failed": 0, "held_cids": 0, "live_requests": 0,
         "slot_references": 0, "protocol_error": 0, "device_errors": 0,
     }
@@ -161,12 +172,13 @@ def rows_from_log(text, size, qps, qd, threads, ops, pages):
         raise ValueError("invalid duration or IOPS")
     # Kernel times and rates are rounded independently in the executable.
     if not (math.isclose(logical, 1e6 * ops / elapsed, rel_tol=1e-4)
-            and math.isclose(physical, 2 * logical, rel_tol=1e-4)):
+            and math.isclose(physical, 1e6 * physical_ops / elapsed, rel_tol=1e-4)):
         raise ValueError("inconsistent logical and physical IOPS")
     return dict(logical_iops=logical, physical_iops=physical, kernel_us=elapsed, lba_bytes=lba_bytes,
                 busy=int(values["busy"]), active_qps=int(values["active_qps"]),
                 max_cids_per_qp=int(values["max_cids_per_qp"]),
-                sq_doorbells=int(values["sq_doorbells"]), gpu_pci=values["gpu_pci"])
+                sq_doorbells=int(values["sq_doorbells"]), gpu_pci=values["gpu_pci"],
+                extra_reads=extra, mean_main_reads_per_extra=ops / extra, max_extra_covered=max_covered)
 
 
 def launch(cmd, logfile):
@@ -202,6 +214,8 @@ def point_metrics(trials, repeats):
         results.append(dict(io_bytes=size, qps=qps, queue_depth=qd, threads=threads, trials=len(rows),
                             median_logical_iops=median, min_logical_iops=min(rates), max_logical_iops=max(rates),
                             median_physical_iops=statistics.median(item["physical_iops"] for item in rows),
+                            median_main_reads_per_extra=statistics.median(item["mean_main_reads_per_extra"]
+                                                                         for item in rows),
                             median_active_qps=statistics.median(item["active_qps"] for item in rows),
                             median_busy=statistics.median(item["busy"] for item in rows),
                             median_gib_s=median * size / 2**30))
@@ -299,7 +313,8 @@ def run(args):
                 if rc:
                     raise RuntimeError(f"Benchmark exited with {rc}; see {log}")
                 try:
-                    trial.update(rows_from_log(contents, size, qps, qd, threads, ops, pages))
+                    trial.update(rows_from_log(contents, size, qps, qd, threads, ops, pages,
+                                               args.extra_batch, args.extra_wait_us))
                 except (KeyError, ValueError) as error:
                     raise RuntimeError(f"Invalid result in {log}: {error}") from error
                 trial["status"] = "ok"

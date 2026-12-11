@@ -21,6 +21,7 @@ struct Range {
 
 enum class ReadStatus : uint8_t { Success, Pending, Busy, Failed, InvalidHandle };
 enum class SqMode : uint8_t { direct, dedicated };
+constexpr uint32_t max_extra_batch = 64;
 
 struct ReadHandle {
     uint32_t request_index = UINT32_MAX;
@@ -35,6 +36,7 @@ struct ReadResult {
 struct QueueStats {
     uint64_t main_cqes;
     uint64_t extra_cqes;
+    uint64_t extra_covered;
     uint64_t device_errors;
     uint64_t sq_slots_reclaimed;
     uint64_t sq_published;
@@ -47,6 +49,7 @@ struct QueueStats {
     uint32_t live_loads;
     uint32_t peak_loads;
     uint32_t cancelled_loads;
+    uint32_t max_extra_covered;
 };
 
 namespace detail {
@@ -104,10 +107,12 @@ struct Prp {
 struct Queue {
     Command* commands;
     uint64_t* ready_times;
+    uint64_t extra_since_ns;
     uint32_t cid_count;
     uint32_t cid_cursor;
     uint32_t extra_head;
     uint32_t extra_tail;
+    uint32_t extra_pending;
     QueueStats stats;
 };
 
@@ -209,6 +214,8 @@ private:
     SqMode sq_mode_{};
     uint32_t sq_batch_{};
     uint64_t sq_wait_ns_{};
+    uint32_t extra_batch_ = 1;
+    uint64_t extra_wait_ns_{};
 
     __device__ ReadResult submit(RangeId range, PageNo page, void* dst) const;
     __device__ ReadHandle reserve_request() const;
@@ -221,6 +228,7 @@ private:
     __device__ bool consume_cq(uint32_t q) const;
     __device__ bool submit_extra(uint32_t q) const;
     __device__ void finish(detail::Queue& queue, uint32_t cid, bool success, uint16_t status) const;
+    __device__ void finish_extra(detail::Queue& queue, uint32_t cid, uint16_t status) const;
     __device__ bool admission_drained() const;
     __device__ void protocol_failure() const;
     __device__ void cancel_drained_queue(uint32_t q) const;
@@ -533,6 +541,23 @@ __device__ inline void DeviceReader::finish(detail::Queue& queue, uint32_t cid,
     Atomic<uint32_t>(queue.stats.live_loads).fetch_sub(1, memory_order_release);
 }
 
+__device__ inline void DeviceReader::finish_extra(detail::Queue& queue, uint32_t cid,
+                                                 uint16_t status) const
+{
+    using namespace detail;
+    uint32_t covered = 0;
+    do {
+        // The CID can be reused as soon as finish releases it.
+        const uint32_t next = queue.commands[cid].next;
+        finish(queue, cid, status == 0, status);
+        cid = next;
+        ++covered;
+    } while (cid != none);
+    queue.stats.extra_covered += covered;
+    if (covered > queue.stats.max_extra_covered)
+        queue.stats.max_extra_covered = covered;
+}
+
 __device__ inline bool DeviceReader::consume_cq(uint32_t q) const
 {
     using namespace detail;
@@ -576,28 +601,33 @@ __device__ inline bool DeviceReader::consume_cq(uint32_t q) const
 
         sq.head.store(sq_head + advance, memory_order_release);
         queue.stats.sq_slots_reclaimed += advance;
-        if (state == command_main)
-            ++queue.stats.main_cqes;
-        else
-            ++queue.stats.extra_cqes;
         ++head;
-
-        if (cqe.status) {
+        if (cqe.status)
             ++queue.stats.device_errors;
-            finish(queue, cqe.cid, false, cqe.status);
-        } else if (state == command_extra) {
-            finish(queue, cqe.cid, true, 0);
-        } else {
-            // Keep the CID and the DMA target until the follow-up READ completes.
-            // This linked list belongs exclusively to this QP's CQ lane.
-            command.next = none;
-            if (queue.extra_tail == none)
-                queue.extra_head = cqe.cid;
-            else
-                queue.commands[queue.extra_tail].next = cqe.cid;
-            queue.extra_tail = cqe.cid;
-            Atomic<uint32_t>(command.state).store(command_deferred, memory_order_relaxed);
+
+        if (state == command_extra) {
+            ++queue.stats.extra_cqes;
+            finish_extra(queue, cqe.cid, cqe.status);
+            continue;
         }
+        ++queue.stats.main_cqes;
+        if (cqe.status) {
+            finish(queue, cqe.cid, false, cqe.status);
+            continue;
+        }
+
+        // Retain the CID and DMA target until this QP's CQ lane completes the batch.
+        command.next = none;
+        if (queue.extra_pending == 0) {
+            queue.extra_head = cqe.cid;
+            if (extra_batch_ > 1)
+                queue.extra_since_ns = bam_io_timestamp();
+        } else {
+            queue.commands[queue.extra_tail].next = cqe.cid;
+        }
+        queue.extra_tail = cqe.cid;
+        ++queue.extra_pending;
+        Atomic<uint32_t>(command.state).store(command_deferred, memory_order_relaxed);
     }
     if (head == start)
         return false;
@@ -612,14 +642,28 @@ __device__ inline bool DeviceReader::submit_extra(uint32_t q) const
     using namespace detail;
     auto& queue = queues_[q];
     bool progress = false;
-    for (unsigned i = 0; i < cq_budget && queue.extra_head != none; ++i) {
+    for (unsigned i = 0; i < cq_budget && queue.extra_pending; ++i) {
+        const uint32_t count = queue.extra_pending;
+        if (count < extra_batch_ && accepting() &&
+            bam_io_timestamp() - queue.extra_since_ns < extra_wait_ns_)
+            break;
         uint32_t ticket;
         if (!reserve_sq(qps_[q].sq, true, ticket))
             break;
+
+        // Detach exactly the successful main CQEs covered by this follow-up.
+        // CQEs observed after its submission will belong to a later batch.
         const uint32_t cid = queue.extra_head;
-        queue.extra_head = queue.commands[cid].next;
+        uint32_t last = cid;
+        const uint32_t batch = count < extra_batch_ ? count : extra_batch_;
+        for (uint32_t i = 1; i < batch; ++i)
+            last = queue.commands[last].next;
+        queue.extra_head = queue.commands[last].next;
+        queue.commands[last].next = none;
+        queue.extra_pending -= batch;
         if (queue.extra_head == none)
             queue.extra_tail = none;
+        // Retaining the original timestamp for a remainder can only flush it sooner.
         write_sqe(q, ticket, cid, true);
         progress = true;
     }
@@ -639,6 +683,7 @@ __device__ inline void DeviceReader::cancel_drained_queue(uint32_t q) const
         }
     }
     queue.extra_head = queue.extra_tail = none;
+    queue.extra_pending = 0;
 }
 
 __device__ inline void DeviceReader::run_cq(uint32_t q) const

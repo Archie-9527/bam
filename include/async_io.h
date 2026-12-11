@@ -19,6 +19,8 @@ struct ReaderOptions {
     SqMode sq_mode = SqMode::direct;
     uint32_t sq_batch = 32;
     uint64_t sq_wait_ns = 4000;
+    uint32_t extra_batch = 1;
+    uint64_t extra_wait_ns = 4000;
 };
 
 struct ReaderAudit {
@@ -103,6 +105,9 @@ inline PageReader::PageReader(const Controller& controller, const std::vector<Ra
         (options.sq_mode != SqMode::direct && options.sq_mode != SqMode::dedicated) ||
         (options.sq_mode == SqMode::dedicated && (!options.sq_batch || !options.sq_wait_ns)))
         throw std::invalid_argument("Invalid async I/O cache or service configuration");
+    if (!options.extra_batch || options.extra_batch > max_extra_batch ||
+        (options.extra_batch > 1 && !options.extra_wait_ns))
+        throw std::invalid_argument("Invalid async I/O follow-up READ batch configuration");
     const size_t blocks_per_page = bytes / block_bytes;
     for (const auto& range : ranges) {
         if (!range.page_count || range.first_lba >= controller.ns.size ||
@@ -198,6 +203,8 @@ inline PageReader::PageReader(const Controller& controller, const std::vector<Ra
     view_.sq_mode_ = options.sq_mode;
     view_.sq_batch_ = options.sq_batch;
     view_.sq_wait_ns_ = options.sq_wait_ns;
+    view_.extra_batch_ = options.extra_batch;
+    view_.extra_wait_ns_ = options.extra_wait_ns;
 }
 
 inline ReaderAudit PageReader::audit() const

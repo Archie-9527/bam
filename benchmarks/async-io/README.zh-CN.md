@@ -135,7 +135,7 @@ auto device_reader = reader.device_view();
 
 应用 lane 调用 async_read_page(range, page, dst, dst_capacity)。缓存命中当场复制并返回 Success。Pending 返回一个句柄，应用可以继续计算或提交其他页，稍后调用 check_and_load_page(handle)。同一页的在途请求共享底层读，各自保留独立的目标缓冲区，在句柄结束前保证目标有效。Busy 表示本次提交没有被接收，可以重试。Failed 表示参数、停止状态或设备错误。已经消费的句柄返回 InvalidHandle。句柄仅可交给发出它的 reader。
 
-普通提交预留一个 SQ 位置给后续 READ。主 READ 完成后，CQ lane 把加载放入该 QP 的附加 READ 待处理队列，并复用仍占用的 CID。在附加 READ 完成后发布页可读。每个实际缺页执行一条附加 READ，合并到同页的应用请求共用该次加载。缓存组内可淘汰无引用的干净页。持有待消费句柄时，缓存页保持固定。
+普通提交预留一个 SQ 位置给附加 READ。主 READ 成功后，CQ lane 把加载放入该 QP 的待处理队列。默认每个实际缺页发一条附加 READ。设置 `--extra-batch` 后，同一个 QP 中已收到成功 CQE 的多个主 READ 可以共用一条附加 READ。它复用批首的 CID 和 DMA 目标，完成后才发布整批页的状态。附加 READ 失败时，整批都收到该 NVMe 错误。未凑满的批次在 `--extra-wait-us` 到期或停止接收请求后可以提交，实际门铃还受 SQ 发布时机约束。合并到同页的应用请求共用该次加载。持有待消费句柄时，缓存页保持固定。
 
 direct 模式由提交者尝试发布已连续就绪的 SQE，CQ lane 会补发遗留的连续区间。dedicated 模式由专用 SQ lane 在凑够 --sq-batch、等待达到 --sq-wait-us 或停止接收时写 doorbell。尚未就绪的 ticket 保留在发布边界之后。
 
@@ -212,9 +212,22 @@ sudo python3 benchmarks/async-io/run_throughput.py \
 | 文件 | 内容 |
 | --- | --- |
 | config.json | BaM HEAD、二进制哈希、SwarmIO 参数和扫描条件 |
-| trials.csv 与每轮日志 | READ 粒度、实际线程/QP/QD、逻辑和物理 IOPS、实际有完成的 QP 数、重试次数与资源回收 |
-| summary.csv | 分粒度和配置记录逻辑 IOPS 中位数和最小/最大值、物理 IOPS 中位数和有效带宽 |
+| trials.csv 与每轮日志 | READ 粒度、实际线程/QP/QD、逻辑和物理 IOPS、实际有完成的 QP 数、重试次数、资源回收和附加 READ 覆盖数 |
+| summary.csv | 分粒度和配置记录逻辑 IOPS 中位数和最小/最大值、物理 IOPS 中位数、有效带宽和每条附加 READ 平均覆盖数的中位数 |
 | geometry-summary.csv | 各粒度、QP/QD 下的峰值线程数及首次达到该配置峰值 95% 的线程数 |
 | peak.json | 按 512 B 和 4 KiB 分别报告最高逻辑 IOPS 和配置、达到该粒度峰值 95% 的最小已测线程数，以及峰值是否落在扫描上界 |
 
 主结果用逻辑 IOPS，等于应用完成的请求数除以 kernel 时长。有效带宽按主 READ 粒度换算，物理 IOPS 单独统计主 READ 与附加 READ。GPU 无法让指定线程和 SQ/CQ 服务同时驻留时，该点记录为 capacity 并排除在峰值之外。日志会保留当前 block 几何可驻留的提交线程数上限。
+
+### 4096 次故障轮询与附加 READ 合批对照
+
+先用 `d9d0486` 构建二进制并运行第一轮。这个提交只改了 CQ lane 读取控制器故障状态的间隔，每 4096 次循环读取一次。第二轮切到包含合批实现的提交，重新构建后运行同一条命令，追加 `--extra-batch 8 --extra-wait-us 4`，并为 `--out` 指定新的目录。保持同一 SwarmIO 实例、GPU、LBA、线程数和 SQ 配置。
+
+~~~bash
+sudo python3 benchmarks/async-io/run_throughput.py \
+  --binary "$bench" --device "$device" --bdf "$bdf" \
+  --io-bytes 512,4096 --qps 256 --queue-depths 512 --threads 4096 \
+  --out results/async-fault-polls-4096
+~~~
+
+用 `median_logical_iops` 对比应用吞吐，用 `median_main_reads_per_extra` 判断实际合批程度。该值为 1 时，每个主 READ 仍对应一条附加 READ。每轮日志中的 `extra_covered` 应等于 `main`，`cqe`、`sq_published` 和 `sq_reclaimed` 都应等于 `main + extra`。吞吐只校验完成与回收。已有参考区间时，可给 `page-verify` 加同样的合批参数校验 GPU 读出的 4 KiB 数据。
