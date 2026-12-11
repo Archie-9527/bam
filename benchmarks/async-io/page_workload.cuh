@@ -2,6 +2,7 @@
 #define BAM_ASYNC_PAGE_WORKLOAD_CUH
 
 #include <async_io.h>
+#include "throughput_pages.h"
 
 namespace async_page_bench {
 
@@ -36,8 +37,10 @@ struct Workload {
     uint32_t pages;
     uint32_t window;
     uint32_t samples_per_worker;
+    uint32_t workers;
 };
 
+template <bool throughput>
 __device__ inline void run_worker(const Workload& work, uint32_t worker)
 {
     using bam_async::ReadStatus;
@@ -54,8 +57,9 @@ __device__ inline void run_worker(const Workload& work, uint32_t worker)
         if (!stopped && issued < work.requests_per_worker && issued - completed < work.window) {
             const uint32_t pos = issued % work.window;
             auto* dst = work.destinations + (base + pos) * bytes;
-            // Both application groups visit the same pages using independent destinations.
-            const uint32_t page = (worker % qps + issued) % work.pages;
+            // The API checks intentionally let the two application groups share pages.
+            const uint32_t page = throughput ? throughput_page(issued * work.workers + worker, work.pages)
+                                             : (worker % qps + issued) % work.pages;
             const uint64_t start = work.latency && issued % sample_stride == 0 ? bam_io_timestamp() : 0;
             const auto result = work.reader.async_read_page(0, page, dst, bytes);
             if (result.status == ReadStatus::Busy) {
@@ -115,10 +119,18 @@ __device__ inline void run_worker(const Workload& work, uint32_t worker)
         work.reader.stop_accepting();
 }
 
+template <bool throughput>
 __global__ void run_pages(Workload work, uint32_t blocks_per_group, bool dedicated)
 {
     const uint32_t group = blockIdx.x / blocks_per_group;
     const uint32_t q = (blockIdx.x % blocks_per_group) * blockDim.x + threadIdx.x;
+    const uint32_t service_groups = dedicated ? 2 : 1;
+    if (throughput && group >= service_groups) {
+        const uint32_t worker = (blockIdx.x - service_groups * blocks_per_group) * blockDim.x + threadIdx.x;
+        if (worker < work.workers)
+            run_worker<true>(work, worker);
+        return;
+    }
     if (q >= work.reader.queue_count())
         return;
     if (group == 0)
@@ -126,7 +138,7 @@ __global__ void run_pages(Workload work, uint32_t blocks_per_group, bool dedicat
     else if (dedicated && group == 1)
         work.reader.run_sq(q);
     else
-        run_worker(work, (group - 1u - uint32_t(dedicated)) * work.reader.queue_count() + q);
+        run_worker<false>(work, (group - service_groups) * work.reader.queue_count() + q);
 }
 
 }  // namespace async_page_bench

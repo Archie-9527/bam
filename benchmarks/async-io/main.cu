@@ -34,7 +34,7 @@ constexpr uint32_t page_bytes = 4096;
 constexpr uint32_t cid_count = 65536;
 constexpr uint32_t latency_stride = 64;
 
-enum class Mode { queue, saturation, verify, page, page_verify };
+enum class Mode { queue, saturation, verify, page, page_verify, throughput };
 enum CommandStage : uint32_t { free_command, main_read, waiting_for_extra, extra_read };
 enum SlotState : uint32_t { pending, needs_extra, complete, failed };
 
@@ -328,27 +328,31 @@ struct Options {
     uint32_t window = 0;
     uint32_t requests = 256;
     uint32_t pages = 16;
+    uint32_t threads = 0;
+    uint32_t block_threads = 64;
     uint32_t cq_blocks = 1;
     uint32_t timeout_seconds = 60;
     bool inject_error = false;
     bam_async::ReaderOptions reader;
 };
 
-bool page_mode(Mode mode) { return mode == Mode::page || mode == Mode::page_verify; }
+bool page_mode(Mode mode) { return mode == Mode::page || mode == Mode::page_verify || mode == Mode::throughput; }
 bool verifies_data(Mode mode) { return mode == Mode::verify || mode == Mode::page_verify; }
 
 void usage()
 {
     std::cout << "nvm-async-io-bench --device /dev/libnvm0 [options]\n"
-              << "  --mode queue|saturation|verify|page|page-verify   default: queue\n"
+              << "  --mode queue|saturation|verify|page|page-verify|throughput   default: queue\n"
               << "  --gpu N --nsid N --qps N --queue-depth N --requests N\n"
-              << "  --window N                      limit in-flight requests per QP / DMA slots\n"
+              << "  --window N                      limit in-flight requests per application lane in page modes\n"
+              << "                                  limit DMA slots per QP in queue/saturation/verify\n"
+              << "  --threads N --block-threads N   throughput application lanes and CUDA block size\n"
               << "  --cq-blocks 1|2 --lba N --pages N --timeout-seconds N\n"
               << "  --reference FILE                required in verify and page-verify modes\n"
               << "  --sq-mode direct|dedicated --sq-batch N --sq-wait-us N  (page modes)\n"
               << "  --cache-slots N --cache-ways N --request-slots N        (page modes)\n"
               << "  --inject-error                  queue mode only\n"
-              << "  Defaults: gpu=0 nsid=1 qps=1 queue-depth=16 requests=256 per QP\n"
+              << "  Defaults: gpu=0 nsid=1 qps=1 queue-depth=16 requests=256 per QP or application lane\n"
               << "            cq-blocks=1 lba=0 pages=16 timeout-seconds=60\n";
 }
 
@@ -394,6 +398,8 @@ Options parse(int argc, char** argv)
                 opts.mode = Mode::page;
             else if (value == "page-verify")
                 opts.mode = Mode::page_verify;
+            else if (value == "throughput")
+                opts.mode = Mode::throughput;
             else
                 throw std::runtime_error("Invalid mode: " + value);
         } else if (option == "--gpu")
@@ -408,12 +414,16 @@ Options parse(int argc, char** argv)
             opts.window = number(value, option, 1, 4096);
         else if (option == "--requests")
             opts.requests = number(value, option, 1, UINT32_MAX / 4u);
+        else if (option == "--threads")
+            opts.threads = number(value, option, 1, UINT32_MAX);
+        else if (option == "--block-threads")
+            opts.block_threads = number(value, option, 32, 1024);
         else if (option == "--cq-blocks")
             opts.cq_blocks = number(value, option, 1, 2);
         else if (option == "--lba")
             opts.lba = number(value, option, 0, UINT64_MAX);
         else if (option == "--pages")
-            opts.pages = number(value, option, 2, 65536);
+            opts.pages = number(value, option, 2, 1u << 30);
         else if (option == "--timeout-seconds")
             opts.timeout_seconds = number(value, option, 1, 86400);
         else if (option == "--sq-mode") {
@@ -444,6 +454,20 @@ Options parse(int argc, char** argv)
         throw std::runtime_error("--reference is required and only accepted in verify and page-verify modes");
     if (opts.inject_error && opts.mode != Mode::queue)
         throw std::runtime_error("--inject-error is available only in queue mode");
+    if (opts.mode == Mode::throughput) {
+#ifdef BAM_IO_PROFILE
+        throw std::runtime_error("Throughput mode requires a BAM_IO_PROFILE=OFF build");
+#endif
+        if (!opts.threads || opts.block_threads % 32 || opts.cq_blocks != 1)
+            throw std::runtime_error("Throughput requires --threads and a warp-aligned --block-threads; service blocks are computed automatically");
+        if (!power_of_two(opts.pages) || uint64_t(opts.threads) * opts.requests > opts.pages)
+            throw std::runtime_error("Throughput requires power-of-two --pages covering --threads * --requests unique reads");
+    } else {
+        if (opts.threads || opts.block_threads != 64)
+            throw std::runtime_error("--threads and --block-threads are available only in throughput mode");
+        if (opts.pages > 65536)
+            throw std::runtime_error("--pages exceeds the limit for this mode");
+    }
     return opts;
 }
 
@@ -598,21 +622,62 @@ bool report(const Options& opts, const Bench& bench, std::vector<uint64_t>& late
     return ok;
 }
 
+struct CapacityLimit : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+struct PageLaunch {
+    uint32_t threads;
+    uint32_t service_blocks;
+    uint32_t app_blocks;
+    uint32_t grid;
+    uint32_t workers;
+    bool dedicated;
+};
+
+PageLaunch page_launch(const cudaDeviceProp& props, const Options& opts, uint32_t qps)
+{
+    using namespace async_page_bench;
+    const bool throughput = opts.mode == Mode::throughput;
+    const bool dedicated = opts.reader.sq_mode == bam_async::SqMode::dedicated;
+    const uint32_t threads = throughput ? opts.block_threads :
+        ((qps + opts.cq_blocks * 32 - 1) / (opts.cq_blocks * 32)) * 32;
+    const uint32_t blocks = (qps + threads - 1) / threads;
+    const uint32_t service = blocks * (1 + uint32_t(dedicated));
+    const uint32_t workers = throughput ? opts.threads : worker_groups * qps;
+    const uint32_t app = throughput ? (workers + threads - 1) / threads : worker_groups * blocks;
+    int active = 0;
+    const auto kernel = throughput ? run_pages<true> : run_pages<false>;
+    check_cuda(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&active, kernel, threads, 0),
+               "Calculate cooperative page grid capacity");
+    const uint32_t capacity = uint32_t(active) * props.multiProcessorCount;
+    if (service + app > capacity) {
+        if (throughput) {
+            const uint32_t limit = capacity > service ? (capacity - service) * threads : 0;
+            throw CapacityLimit("CAPACITY app_threads=" + std::to_string(workers) +
+                                " max_app_threads=" + std::to_string(limit));
+        }
+        throw std::runtime_error("Page producers and queue services do not fit in the cooperative grid");
+    }
+    return {threads, blocks, app, service + app, workers, dedicated};
+}
+
 bool run_page_benchmark(Controller& ctrl, const cudaDeviceProp& props, const Options& opts,
                         const std::vector<uint32_t>& reference)
 {
     using namespace async_page_bench;
+    const bool throughput = opts.mode == Mode::throughput;
     const uint32_t window = opts.window ? opts.window : 4;
-    const uint32_t workers = worker_groups * ctrl.n_qps;
-    bool dedicated = opts.reader.sq_mode == bam_async::SqMode::dedicated;
-    const uint32_t threads = ((ctrl.n_qps + opts.cq_blocks * 32 - 1) / (opts.cq_blocks * 32)) * 32;
-    uint32_t blocks = (ctrl.n_qps + threads - 1) / threads;
-    const uint32_t grid = (1 + uint32_t(dedicated) + worker_groups) * blocks;
-    int active = 0;
-    check_cuda(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&active, run_pages, threads, 0),
-               "Calculate cooperative page grid capacity");
-    if (grid > uint32_t(active) * props.multiProcessorCount)
-        throw std::runtime_error("Page producers and queue services do not fit in the cooperative grid");
+    auto layout = page_launch(props, opts, ctrl.n_qps);
+    const uint32_t workers = layout.workers;
+    if (throughput) {
+        if (ctrl.n_qps != opts.qps)
+            throw std::runtime_error("The controller could not create the requested throughput QPs");
+        for (uint32_t q = 0; q < ctrl.n_qps; ++q) {
+            if (ctrl.h_qps[q]->sq.qs != opts.queue_depth || ctrl.h_qps[q]->cq.qs != opts.queue_depth)
+                throw std::runtime_error("The controller could not create the requested throughput queue depth");
+        }
+    }
 
     bam_async::PageReader reader(ctrl, {{opts.lba, opts.pages}}, opts.reader);
     const size_t outstanding = size_t(workers) * window;
@@ -636,12 +701,19 @@ bool run_page_benchmark(Controller& ctrl, const cudaDeviceProp& props, const Opt
     Workload work{reader.device_view(), static_cast<Pending*>(requests.get()),
                   static_cast<uint8_t*>(destinations.get()), static_cast<const uint8_t*>(gold.get()),
                   static_cast<WorkerStats*>(stats.get()), static_cast<uint64_t*>(latency.get()),
-                  static_cast<uint32_t*>(remaining.get()), opts.requests, opts.pages, window, samples_per_worker};
-    std::cout << "mode=" << (reference.empty() ? "page" : "page-verify")
+                  static_cast<uint32_t*>(remaining.get()), opts.requests, opts.pages, window, samples_per_worker,
+                  workers};
+    char gpu_pci[32]{};
+    check_cuda(cudaDeviceGetPCIBusId(gpu_pci, sizeof(gpu_pci), opts.gpu), "Query benchmark GPU BDF");
+    std::cout << "mode=" << (throughput ? "throughput" : reference.empty() ? "page" : "page-verify")
+              << " gpu=" << opts.gpu << " gpu_pci=" << gpu_pci
+              << " sq_mode=" << (layout.dedicated ? "dedicated" : "direct")
               << " actual_qps=" << ctrl.n_qps << " sq_depth=" << ctrl.h_qps[0]->sq.qs
-              << " cq_depth=" << ctrl.h_qps[0]->cq.qs << " cq_blocks=" << blocks
-              << " sq_blocks=" << (dedicated ? blocks : 0) << " app_blocks=" << worker_groups * blocks
-              << " threads_per_block=" << threads << " window_per_worker=" << window
+              << " cq_depth=" << ctrl.h_qps[0]->cq.qs << " cq_blocks=" << layout.service_blocks
+              << " sq_blocks=" << (layout.dedicated ? layout.service_blocks : 0)
+              << " app_blocks=" << layout.app_blocks << " app_threads=" << workers
+              << " threads_per_block=" << layout.threads << " window_per_worker=" << window
+              << " requests_per_worker=" << opts.requests << " first_lba=" << opts.lba
               << " cache_slots=" << opts.reader.cache_slots << " cache_ways=" << opts.reader.cache_ways
               << " request_slots=" << opts.reader.request_count << " pages=" << opts.pages
               << " sq_batch=" << opts.reader.sq_batch << " sq_wait_ns=" << opts.reader.sq_wait_ns
@@ -651,8 +723,9 @@ bool run_page_benchmark(Controller& ctrl, const cudaDeviceProp& props, const Opt
     std::signal(SIGTERM, request_stop);
     Event end;
     Event start;
-    void* args[] = {&work, &blocks, &dedicated};
-    check_cuda(cudaLaunchCooperativeKernel(reinterpret_cast<const void*>(run_pages), grid, threads, args),
+    void* args[] = {&work, &layout.service_blocks, &layout.dedicated};
+    const auto kernel = throughput ? run_pages<true> : run_pages<false>;
+    check_cuda(cudaLaunchCooperativeKernel(reinterpret_cast<const void*>(kernel), layout.grid, layout.threads, args),
                "Launch page I/O workload");
     if (!wait_for_benchmark(ctrl, end.event, opts.timeout_seconds))
         return false;
@@ -673,12 +746,13 @@ bool run_page_benchmark(Controller& ctrl, const cudaDeviceProp& props, const Opt
         total.mismatches += worker.mismatches;
     }
     uint64_t main = 0, extra = 0, published = 0, reclaimed = 0, sq_db = 0, cq_db = 0;
-    uint64_t errors = 0, peak_live = 0;
+    uint64_t errors = 0, peak_live = 0, active_qps = 0;
     bool drained = true;
 #ifdef BAM_IO_PROFILE
     uint64_t cq_checks = 0, cq_misses = 0, sq_wait = 0, max_wait = 0;
 #endif
     for (const auto& q : audit.queues) {
+        active_qps += q.main_cqes != 0;
         main += q.main_cqes;
         extra += q.extra_cqes;
         published += q.sq_published;
@@ -697,18 +771,19 @@ bool run_page_benchmark(Controller& ctrl, const cudaDeviceProp& props, const Opt
 #endif
     }
     const uint64_t merged = total.pending >= main ? total.pending - main : 0;
+    const bool cold = !throughput || (!total.hits && !merged && main == total.completed);
     const bool ok = drained && main && main == extra && main <= total.pending &&
                     total.completed == uint64_t(workers) * opts.requests &&
                     total.hits + total.pending == total.completed && !total.failures && !total.mismatches &&
                     !audit.live_requests && !audit.slot_references && !audit.held_cids &&
-                    !audit.protocol_error && !audit.device_drained && !errors;
+                    !audit.protocol_error && !audit.device_drained && !errors && cold;
     std::cout << "completed=" << total.completed << " hits=" << total.hits << " merged=" << merged
               << " busy=" << total.busy << " app_queries=" << total.queries << " failed=" << total.failures
               << " mismatches=" << total.mismatches << '\n'
               << "main=" << main << " extra=" << extra << " cqe=" << main + extra
               << " sq_published=" << published << " sq_reclaimed=" << reclaimed
               << " sq_doorbells=" << sq_db << " cq_doorbells=" << cq_db
-              << " max_cids_per_qp=" << peak_live << '\n'
+              << " max_cids_per_qp=" << peak_live << " active_qps=" << active_qps << '\n'
               << "held_cids=" << audit.held_cids << " live_requests=" << audit.live_requests
               << " slot_references=" << audit.slot_references << " protocol_error=" << audit.protocol_error
               << " device_errors=" << errors << '\n';
@@ -740,6 +815,8 @@ bool run(const Options& opts)
     check_cuda(cudaGetDeviceProperties(&props, opts.gpu), "Query CUDA device");
     if (!props.cooperativeLaunch)
         throw std::runtime_error("The benchmark requires cooperative kernel launch");
+    if (opts.mode == Mode::throughput)
+        page_launch(props, opts, opts.qps);  // Reject residency limits before resetting the controller.
 
     // The watchdog depends on SwarmIO holding CSTS.RDY until DMA is drained.
     std::cout << "stage=queue_setup requested_qps=" << opts.qps
@@ -869,6 +946,9 @@ int main(int argc, char** argv)
     }
     try {
         return run(parse(argc, argv)) ? 0 : 1;
+    } catch (const CapacityLimit& e) {
+        std::cerr << e.what() << '\n';
+        return 77;
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
         return 1;

@@ -1,0 +1,314 @@
+#!/usr/bin/env python3
+"""Sweep the BaM async read API on an already bound single-DSA SwarmIO instance."""
+
+import argparse
+import csv
+import hashlib
+import itertools
+import json
+import math
+import os
+import re
+import shlex
+import signal
+import stat
+import statistics
+import subprocess
+import sys
+from pathlib import Path
+
+
+PARAMETERS = Path("/sys/module/swarmio/parameters")
+SWARMIO_IDS = ("0x0c51", "0x0110")
+PAGE_BYTES = 4096
+MODULE_KNOBS = (
+    "dsa_num_devs", "dsa_num_grps_per_dev", "dsa_num_wqs_per_grp",
+    "dsa_num_engs_per_grp", "dsa_wq_sizes", "dsa_wq_priorities",
+    "disp_using_dma", "worker_using_dma", "num_service_units",
+    "num_workers_per_service_unit", "cpus", "num_sched_insts", "io_unit_shift",
+    "read_sched_delay", "read_min_delay", "dma_batch_size",
+    "num_dma_descs_per_disp", "num_dma_descs_per_worker", "prepare_unload",
+)
+
+
+def positive(value):
+    n = int(value)
+    if n < 1:
+        raise argparse.ArgumentTypeError("expected a positive integer")
+    return n
+
+
+def numbers(value):
+    return sorted({positive(item.strip()) for item in value.split(",")})
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", type=Path, required=True)
+    parser.add_argument("--device", type=Path, required=True)
+    parser.add_argument("--bdf", required=True, help="PCI BDF of the intended SwarmIO instance")
+    parser.add_argument("--out", type=Path, required=True, help="new result directory")
+    parser.add_argument("--gpu", type=int, default=0)
+    parser.add_argument("--nsid", type=positive, default=1)
+    parser.add_argument("--lba", type=int, default=0, help="first LBA of the read-only test region")
+    parser.add_argument("--threads", type=numbers, default=[64, 256, 1024, 4096, 8192, 16384, 32768, 65536])
+    parser.add_argument("--qps", type=numbers, default=[32, 128, 256])
+    parser.add_argument("--queue-depths", type=numbers, default=[512])
+    parser.add_argument("--ops", type=positive, default=2**20, help="fixed logical 4 KiB reads per trial")
+    parser.add_argument("--repeats", type=positive, default=3)
+    parser.add_argument("--peak-fraction", type=float, default=0.95)
+    parser.add_argument("--block-threads", type=positive, default=64)
+    parser.add_argument("--window", type=positive, default=1)
+    parser.add_argument("--cache-slots", type=positive, default=8192)
+    parser.add_argument("--cache-ways", type=positive, default=4)
+    parser.add_argument("--request-slots", type=positive, default=65536)
+    parser.add_argument("--sq-mode", choices=("direct", "dedicated"), default="dedicated")
+    parser.add_argument("--sq-batch", type=positive, default=32)
+    parser.add_argument("--sq-wait-us", type=positive, default=4)
+    parser.add_argument("--timeout-seconds", type=positive, default=300)
+    parser.add_argument("--dry-run", action="store_true", help="print the matrix without accessing devices")
+    args = parser.parse_args(argv)
+    if args.gpu < 0 or not 0 <= args.lba < 2**64 or not 1 <= args.nsid < 2**32 - 1:
+        parser.error("invalid GPU, namespace or LBA")
+    if not re.fullmatch(r"[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]", args.bdf):
+        parser.error("--bdf must be a full PCI address, for example 0001:10:00.0")
+    args.bdf = args.bdf.lower()
+    if (not 2 <= args.ops <= 2**30 or any(args.ops % n for n in args.threads)
+            or not 0 < args.peak_fraction <= 1):
+        parser.error("--ops must be divisible by every thread count and in [2, 2^30]; peak fraction must be in (0, 1]")
+    if max(args.qps) > 256 or any(d < 4 or d > 4096 or d & (d - 1) for d in args.queue_depths):
+        parser.error("QP counts must be at most 256 and queue depths powers of two in [4, 4096]")
+    if not 32 <= args.block_threads <= 1024 or args.block_threads % 32:
+        parser.error("--block-threads must be warp-aligned and in [32, 1024]")
+    if (args.window > 4096 or args.cache_slots > 65536 or args.cache_ways > 32
+            or args.cache_slots % args.cache_ways or args.request_slots > 1048576
+            or args.sq_batch > 65535 or args.sq_wait_us > 1000000 or args.timeout_seconds > 86400):
+        parser.error("invalid benchmark resource configuration")
+    args.pages = 1 << (args.ops - 1).bit_length()
+    return args
+
+
+def check_bound_instance(device, bdf):
+    node = device.resolve(strict=True)
+    info = node.stat()
+    if not stat.S_ISCHR(info.st_mode):
+        raise RuntimeError(f"{node} must be a libnvm character device")
+    entry = Path("/sys/class/misc") / node.name
+    if (entry / "dev").read_text().strip() != f"{os.major(info.st_rdev)}:{os.minor(info.st_rdev)}":
+        raise RuntimeError(f"{node} does not match the registered misc device")
+    pci = (entry / "device").resolve(strict=True)
+    ids = tuple((pci / key).read_text().strip().lower() for key in ("vendor", "device"))
+    if pci.name != bdf or ids != SWARMIO_IDS:
+        raise RuntimeError(f"{node} resolves to {pci.name} {ids}, expected SwarmIO at {bdf}")
+    params = {key: (PARAMETERS / key).read_text().strip()
+              for key in MODULE_KNOBS if (PARAMETERS / key).exists()}
+    if (params.get("dsa_num_devs") != "1" or params.get("disp_using_dma") != "Y"
+            or params.get("worker_using_dma") != "Y"):
+        raise RuntimeError("Expected one DSA with dispatcher DMA and payload DMA enabled")
+    if params.get("prepare_unload", "0") != "0":
+        raise RuntimeError("SwarmIO is preparing to unload")
+    return params
+
+
+def command(args, qps, qd, threads):
+    options = {
+        "device": args.device, "mode": "throughput", "gpu": args.gpu, "nsid": args.nsid,
+        "lba": args.lba, "pages": args.pages, "qps": qps, "queue-depth": qd,
+        "threads": threads, "block-threads": args.block_threads, "requests": args.ops // threads,
+        "window": args.window, "cache-slots": args.cache_slots, "cache-ways": args.cache_ways,
+        "request-slots": args.request_slots, "sq-mode": args.sq_mode, "sq-batch": args.sq_batch,
+        "sq-wait-us": args.sq_wait_us, "timeout-seconds": args.timeout_seconds,
+    }
+    cmd = [str(args.binary.resolve())]
+    for key, value in options.items():
+        cmd.extend(("--" + key, str(value)))
+    return cmd
+
+
+def rows_from_log(text, qps, qd, threads, ops, pages):
+    keys = ("mode=", "completed=", "main=", "held_cids=", "kernel_us=")
+    values = dict(token.split("=", 1) for line in text.splitlines() if line.startswith(keys)
+                  for token in line.split() if "=" in token)
+    if "PASS" not in text.splitlines() or values.get("mode") != "throughput":
+        raise ValueError("missing throughput PASS")
+    expected = {
+        "actual_qps": qps, "sq_depth": qd, "cq_depth": qd, "app_threads": threads,
+        "pages": pages, "requests_per_worker": ops // threads,
+        "completed": ops, "main": ops, "extra": ops, "cqe": 2 * ops,
+        "sq_published": 2 * ops, "sq_reclaimed": 2 * ops,
+        "hits": 0, "merged": 0, "failed": 0, "held_cids": 0, "live_requests": 0,
+        "slot_references": 0, "protocol_error": 0, "device_errors": 0,
+    }
+    for key, want in expected.items():
+        if int(values[key]) != want:
+            raise ValueError(f"{key}={values[key]}, expected {want}")
+    elapsed = float(values["kernel_us"])
+    logical = float(values["logical_iops"])
+    physical = float(values["physical_iops"])
+    if not all(math.isfinite(x) and x > 0 for x in (elapsed, logical, physical)):
+        raise ValueError("invalid duration or IOPS")
+    # Kernel times and rates are rounded independently in the executable.
+    if not (math.isclose(logical, 1e6 * ops / elapsed, rel_tol=1e-4)
+            and math.isclose(physical, 2 * logical, rel_tol=1e-4)):
+        raise ValueError("inconsistent logical and physical IOPS")
+    return dict(logical_iops=logical, physical_iops=physical, kernel_us=elapsed,
+                busy=int(values["busy"]), active_qps=int(values["active_qps"]),
+                max_cids_per_qp=int(values["max_cids_per_qp"]),
+                sq_doorbells=int(values["sq_doorbells"]), gpu_pci=values["gpu_pci"])
+
+
+def launch(cmd, logfile):
+    with logfile.open("w") as log, subprocess.Popen(
+            cmd, stdout=log, stderr=subprocess.STDOUT, start_new_session=True) as job:
+        try:
+            return job.wait()
+        except KeyboardInterrupt:
+            print("Interrupting the benchmark and waiting for its device drain.", file=sys.stderr, flush=True)
+            if job.poll() is None:
+                job.send_signal(signal.SIGINT)
+            while True:
+                try:
+                    job.wait()
+                    break
+                except KeyboardInterrupt:
+                    continue
+            raise
+
+
+def point_metrics(trials, repeats):
+    groups = {}
+    for trial in trials:
+        if trial["status"] == "ok":
+            key = trial["qps"], trial["queue_depth"], trial["threads"]
+            groups.setdefault(key, []).append(trial)
+    results = []
+    for (qps, qd, threads), rows in sorted(groups.items()):
+        if len(rows) != repeats:
+            continue
+        rates = [item["logical_iops"] for item in rows]
+        median = statistics.median(rates)
+        results.append(dict(qps=qps, queue_depth=qd, threads=threads, trials=len(rows),
+                            median_logical_iops=median, min_logical_iops=min(rates), max_logical_iops=max(rates),
+                            median_physical_iops=statistics.median(item["physical_iops"] for item in rows),
+                            median_active_qps=statistics.median(item["active_qps"] for item in rows),
+                            median_busy=statistics.median(item["busy"] for item in rows),
+                            median_gib_s=median * PAGE_BYTES / 2**30))
+    return results
+
+
+def pick_peak(points, fraction):
+    top = max(points, key=lambda item: (item["median_logical_iops"], -item["threads"]))
+    target = top["median_logical_iops"] * fraction
+    knee = min((item for item in points if item["median_logical_iops"] >= target),
+               key=lambda item: (item["threads"], -item["median_logical_iops"]))
+    return top, knee, target
+
+
+def write_csv(path, rows):
+    with path.open("w", newline="") as file:
+        fields = list(dict.fromkeys(key for row in rows for key in row))
+        if fields:
+            writer = csv.DictWriter(file, fieldnames=fields)
+            writer.writeheader()
+            writer.writerows(rows)
+
+
+def write_results(args, trials):
+    write_csv(args.out / "trials.csv", trials)
+    points = point_metrics(trials, args.repeats)
+    write_csv(args.out / "summary.csv", points)
+    shapes = {}
+    for item in points:
+        shapes.setdefault((item["qps"], item["queue_depth"]), []).append(item)
+    per_shape = []
+    for (qps, qd), rows in sorted(shapes.items()):
+        top, knee, _ = pick_peak(rows, args.peak_fraction)
+        per_shape.append(dict(qps=qps, queue_depth=qd, best_threads=top["threads"],
+                              peak_logical_iops=top["median_logical_iops"],
+                              first_near_peak_threads=knee["threads"],
+                              largest_measured_threads=max(item["threads"] for item in rows)))
+    write_csv(args.out / "geometry-summary.csv", per_shape)
+    report = dict(completed_points=len(points), threshold_fraction=args.peak_fraction)
+    if points:
+        top, knee, target = pick_peak(points, args.peak_fraction)
+        shape = shapes[(top["qps"], top["queue_depth"])]
+        report.update(highest=top, min_threads_at_fraction=knee, threshold_iops=target,
+                      at_largest_measured_threads=top["threads"] == max(item["threads"] for item in shape))
+    (args.out / "peak.json").write_text(json.dumps(report, indent=2) + "\n")
+    return report
+
+
+def run(args):
+    points = list(itertools.product(args.qps, args.queue_depths, args.threads))
+    if args.dry_run:
+        for qps, qd, threads in points:
+            print(f"{args.repeats}x {shlex.join(command(args, qps, qd, threads))}")
+        return 0
+
+    args.binary = args.binary.resolve(strict=True)
+    args.device = args.device.resolve(strict=True)
+    params = check_bound_instance(args.device, args.bdf)
+    args.out.mkdir(parents=True, exist_ok=False)
+    repo = Path(__file__).resolve().parents[2]
+    head = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"],
+                          capture_output=True, text=True, check=False).stdout.strip()
+    manifest = dict(options=vars(args), swarmio=params, bam_head=head,
+                    binary_sha256=hashlib.sha256(args.binary.read_bytes()).hexdigest())
+    (args.out / "config.json").write_text(json.dumps(manifest, indent=2, default=str) + "\n")
+
+    trials = []
+    try:
+        for qps, qd, threads in points:
+            cmd = command(args, qps, qd, threads)
+            for repeat in range(1, args.repeats + 1):
+                if check_bound_instance(args.device, args.bdf) != params:
+                    raise RuntimeError("SwarmIO module configuration changed during the sweep")
+                stem = f"t{threads}-qp{qps}-qd{qd}-run{repeat}"
+                log = args.out / (stem + ".log")
+                trial = dict(qps=qps, queue_depth=qd, threads=threads, repeat=repeat, log=log.name,
+                             status="interrupted")
+                print(f"{stem}: {args.ops} reads", flush=True)
+                trials.append(trial)
+                rc = launch(cmd, log)
+                contents = log.read_text(errors="replace")
+                if rc == 77 and (capacity := re.search(r"^CAPACITY .*max_app_threads=(\d+)$", contents, re.M)):
+                    trial.update(status="capacity", max_app_threads=int(capacity.group(1)))
+                    print(capacity.group(0), flush=True)
+                    break
+                trial["status"] = "failed"
+                if rc:
+                    raise RuntimeError(f"Benchmark exited with {rc}; see {log}")
+                try:
+                    trial.update(rows_from_log(contents, qps, qd, threads, args.ops, args.pages))
+                except (KeyError, ValueError) as error:
+                    raise RuntimeError(f"Invalid result in {log}: {error}") from error
+                trial["status"] = "ok"
+                print(f"  {trial['logical_iops']:,.0f} logical IOPS", flush=True)
+    finally:
+        report = write_results(args, trials)
+
+    if not report["completed_points"]:
+        raise RuntimeError("No complete throughput points")
+    top, knee = report["highest"], report["min_threads_at_fraction"]
+    print(f"Peak: {top['median_logical_iops']:,.0f} logical IOPS at "
+          f"{top['threads']} threads, {top['qps']} QP, QD {top['queue_depth']}")
+    print(f"First tested point reaching {args.peak_fraction:.1%}: {knee['threads']} threads, "
+          f"{knee['qps']} QP, QD {knee['queue_depth']}")
+    if report["at_largest_measured_threads"]:
+        print("Peak is at the highest measured thread count for its QP/QD; saturation is unconfirmed.")
+    return 0
+
+
+def interrupt(_signum, _frame):
+    raise KeyboardInterrupt
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, interrupt)
+    try:
+        sys.exit(run(parse_args()))
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except (OSError, RuntimeError) as error:
+        print(error, file=sys.stderr)
+        sys.exit(1)

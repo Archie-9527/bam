@@ -158,3 +158,59 @@ done
 这里的 --window 是每个应用 lane 的在途句柄上限。两组应用 lane 访问同一个页序列，每条请求拥有独立的目标槽。判通过程检查主和附加 READ 的完成数、物理提交与回收数，以及最终的 held_cids、live_requests 和 slot_references。hits 是直接命中的次数，merged 是合并到其他缺页加载的应用请求数。
 
 已通过独立方式准备好第 3 节的参考数据后，给上述命令加 --lba "$lba" --reference "$reference"，把模式改为 page-verify，bitwise 校验应用目标缓冲区。BAM_IO_PROFILE=ON 额外输出应用完成等待 P99、SQ ready 至发布的平均和最大等待、CQ phase 检查及其 miss。BAM_IO_PROFILE=OFF 用于吞吐对照。
+
+## 单 DSA 异步读吞吐扫描
+
+throughput 模式测量完整异步读 API。GPU 应用线程通过 async_read_page() 发请求，通过 check_and_load_page() 消费句柄和复制页数据。专用 CQ 和可选的专用 SQ lane 不计入提交线程数。--threads 是实际启动并发起请求的 GPU 应用 lane 数。--block-threads 固定 CUDA block 大小，默认 64。--window 是每个应用 lane 的在途句柄上限，扫线程时保持固定。
+
+沿用之前 SwarmIO 单 DSA 吞吐测试的参数轴和统计口径。每轮固定主请求总数，每个线程点运行三次，按中位数报告。SQ 模式、每线程窗口、GPU、DSA、缓存大小和读区间在一个结果集内固定。每轮对 4 KiB 页使用确定性的伪随机排列，每个页最多读取一次。这样测到的是缺页读取吞吐，日志要求 hits=0、merged=0。旧 BaM 吞吐测试在 128 MiB 范围里重复每线程选定的 LBA，两组地址负载有差异。
+
+默认主请求总数是 1,048,576，覆盖 4 GiB 的唯一页。较小的实验盘或冒烟测试可以用 --ops 65536，此时覆盖 256 MiB。总请求数必须能被扫描中的每个线程数整除。空盘即可运行，测试保持只读。
+
+### 保持当前绑定并编译
+
+使用已加载的单 DSA SwarmIO 吞吐配置与 libnvm 字符设备。dispatcher 和 worker 的 DSA DMA 都应处于开启状态。扫描脚本只读核对 SwarmIO 模块参数、字符设备及其 PCI BDF，保留当前配置和绑定。运行前结束占用同一虚拟控制器的其他 benchmark。吞吐使用无插桩的 SwarmIO 模块和 BAM_IO_PROFILE=OFF 的 BaM 二进制。
+
+在服务器的 BaM 目录执行。从已配置好的 CUDA 构建目录编译，以下以 build-cuda13 为例。
+
+~~~bash
+build=build-cuda13
+cmake -S . -B "$build" -DBAM_IO_PROFILE=OFF
+cmake --build "$build" --target async-io-benchmark-module --parallel
+
+bench="$build/bin/nvm-async-io-bench"
+device=/dev/libnvm0
+bdf=0001:10:00.0
+~~~
+
+将 bdf 改为这轮 SwarmIO 虚拟盘的实际 PCI 地址。先跑 4 个线程点，一次重复用于冒烟。加 --dry-run 可仅查看命令矩阵。
+
+~~~bash
+sudo python3 benchmarks/async-io/run_throughput.py \
+  --binary "$bench" --device "$device" --bdf "$bdf" \
+  --threads 64,256,1024,4096 --qps 32 --queue-depths 512 \
+  --ops 65536 --repeats 1 --out "results/async-single-smoke-$(date +%Y%m%d-%H%M%S)"
+~~~
+
+### 正式扫描和结果
+
+~~~bash
+sudo python3 benchmarks/async-io/run_throughput.py \
+  --binary "$bench" --device "$device" --bdf "$bdf" \
+  --threads 64,256,1024,4096,8192,16384,32768,65536 \
+  --qps 32,64,128,256 --queue-depths 512 \
+  --window 1 --sq-mode dedicated --ops 1048576 --repeats 3 \
+  --out "results/async-single-throughput-$(date +%Y%m%d-%H%M%S)"
+~~~
+
+需要覆盖旧测试的 QD 矩阵时，使用 --queue-depths 256,512,1024。如果最高点位于该 QP/QD 已测线程数的上界，结果只能说明当前扫描范围内的最高值。可以在临近峰值处细化线程步长，或把窗口、SQ 模式作为下一组固定参数来测。
+
+| 文件 | 内容 |
+| --- | --- |
+| config.json | BaM HEAD、二进制哈希、SwarmIO 参数和扫描条件 |
+| trials.csv 与每轮日志 | 实际线程/QP/QD、逻辑和物理 IOPS、实际有完成的 QP 数、重试次数与资源回收 |
+| summary.csv | 每点的逻辑 IOPS 中位数和最小/最大值、物理 IOPS 中位数和有效带宽 |
+| geometry-summary.csv | 每个 QP/QD 的峰值线程数及首次达到该配置峰值 95% 的线程数 |
+| peak.json | 全部有效点的最高逻辑 IOPS 和对应配置、首次达到全局峰值 95% 的最小已测线程数，以及峰值是否落在扫描上界 |
+
+主结果用逻辑 IOPS，等于应用完成的 4 KiB 页数除以 kernel 时长。物理 IOPS 单独统计主 READ 与附加 READ。GPU 无法让指定线程和 SQ/CQ 服务同时驻留时，该点记录为 capacity 并排除在峰值之外。日志会保留当前 block 几何可驻留的提交线程数上限。
