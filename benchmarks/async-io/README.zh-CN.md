@@ -70,52 +70,24 @@ sudo "$bench" --device "$device" --mode saturation \
 
 **3. GPU 上逐页校验数据**
 
-空的 SwarmIO 盘也可以测试。先向同一个虚拟盘的保留 LBA 区间写入 16 个不同的 4 KiB 测试页，保留写入源文件作为参考。直接操作块设备即可，无需创建文件系统。benchmark 仍只发 READ。SwarmIO 构建需启用实际 payload 传输，即 CONFIG_SWARMIO_WORKER_SKIP_IO=n。
+保留当前 SwarmIO 实例及其 libnvm 绑定。实验 06、07 使用预先准备好的原始参考文件，文件内容要与同一个 SwarmIO 实例上指定 LBA 区间逐字节一致。16 个 4 KiB 页共 65,536 字节，相邻页以及首尾页需要不同。verify 只提交 READ。
 
-先在 BaM 目录生成参考文件，再用项目脚本将同一个虚拟控制器暂时切回 Linux nvme 驱动。保持 SwarmIO 实例运行。以下 BDF 采用实验脚本的示例值，按服务器实际的虚拟控制器修改。切换前先结束使用 libnvm 的测试进程。
+共享服务器上跳过驱动切换和 libnvm 模块重载。重载 libnvm 时，驱动也会探测其他当前未绑定的 NVMe 设备。空盘没有对应的参考数据时，把 06、07 记为未执行。其他实验仍可用来判断 CQ 消费和资源回收，数据可见性与 LBA 内容的验收留待补测。
+
+运行前通过 sysfs 确认当前字符设备对应预期的 SwarmIO PCI BDF。以下步骤只读取 sysfs。
 
 ~~~bash
-reference="$(realpath "$out")/known-pages.raw"
-python3 - "$reference" <<'PYTHON'
-import hashlib
-import sys
-from pathlib import Path
-
-pages = [hashlib.shake_256(f"bam-async-io-page-{i}".encode()).digest(4096)
-         for i in range(16)]
-Path(sys.argv[1]).write_bytes(b"".join(pages))
-PYTHON
-
-swarmio_root=$(git -C .. rev-parse --show-toplevel)
-bdf=0001:10:00.0
-sudo bash "$swarmio_root/scripts/load_bam.sh" -u "$bdf"
-sudo udevadm settle
-lsblk -o NAME,PATH,MODEL,SIZE,LOG-SEC,MOUNTPOINT
+node=$(basename "$(readlink -e "$device")")
+pci=$(readlink -e "/sys/class/misc/$node/device")
+printf 'Mapped PCI device: %s\n' "$pci"
+cat "$pci/vendor" "$pci/device"
 ~~~
 
-将下面的 ns 改成该 BDF 对应的未挂载实验 namespace，例如 /dev/nvme2n1。下面的写入只覆盖从 4 MiB 偏移开始的 64 KiB 保留区间。命令先校验块设备的 sysfs 路径属于指定的 BDF，再写入并从盘上直接读回比对。只在比对成功后切回 libnvm。
+当前 SwarmIO 的 PCI vendor/device 标识为 0x0c51 / 0x0110。还需核对路径末尾的 BDF 与启动日志中的测试设备相同。已知参考数据就绪后，将以下两个变量设为实际文件和对应起始 LBA。
 
 ~~~bash
-ns=/dev/nvmeXn1
-ns_path=$(readlink -f "/sys/class/block/$(basename "$ns")")
-if [[ -b "$ns" && "$ns_path" == *"/$bdf/"* ]] &&
-   sector_bytes=$(sudo blockdev --getss "$ns") &&
-   (( sector_bytes > 0 && 4096 % sector_bytes == 0 )) &&
-   sudo dd if="$reference" of="$ns" bs=4096 seek=1024 count=16 \
-     oflag=direct conv=notrunc,fsync status=none &&
-   (sudo dd if="$ns" bs=4096 skip=1024 count=16 iflag=direct status=none |
-     cmp "$reference" -); then
-  lba=$((4 * 1024 * 1024 / sector_bytes))
-  printf 'Fixture verified at LBA %s\n' "$lba"
-  sudo bash "$swarmio_root/scripts/load_bam.sh" "$bdf"
-else
-  echo "Fixture setup failed. Check the namespace, BDF and payload configuration." >&2
-fi
-~~~
-
-512 B 逻辑块对应 lba=8192。重新绑定后确认 device 仍指向这个实例的 libnvm 设备，然后在同一 shell 中运行 GPU 校验。
-
-~~~bash
+reference=/path/to/known-pages.raw
+lba=8192
 
 sudo "$bench" --device "$device" --mode verify --reference "$reference" \
   --lba "$lba" --pages 16 --qps 1 --queue-depth 16 --requests 256 \
