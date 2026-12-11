@@ -20,15 +20,21 @@
 #include <nvm_cmd.h>
 #include <nvm_parallel_queue.h>
 
-#include "completion.h"
+#include <nvm_cqe.h>
+
+#include "page_workload.cuh"
 
 namespace async_bench {
+
+using bam_nvme::decode_completion;
+using bam_nvme::phase_matches;
+using bam_nvme::sq_head_distance;
 
 constexpr uint32_t page_bytes = 4096;
 constexpr uint32_t cid_count = 65536;
 constexpr uint32_t latency_stride = 64;
 
-enum class Mode { queue, saturation, verify };
+enum class Mode { queue, saturation, verify, page, page_verify };
 enum CommandStage : uint32_t { free_command, main_read, waiting_for_extra, extra_read };
 enum SlotState : uint32_t { pending, needs_extra, complete, failed };
 
@@ -96,7 +102,7 @@ __device__ void submit_read(const Bench& bench, uint32_t q, uint32_t slot_idx, b
     auto& slot = bench.slots[index];
     auto& command = bench.commands[static_cast<size_t>(q) * cid_count + slot.cid];
 
-    alignas(32) nvm_cmd_t cmd{};
+    nvm_cmd_t cmd{};
     nvm_cmd_header(&cmd, slot.cid, NVM_IO_READ, qp.nvmNamespace);
     nvm_cmd_data_ptr(&cmd, bench.prp[index], 0);
     nvm_cmd_rw_blks(&cmd, bench.first_lba + uint64_t(slot.page) * bench.blocks_per_page,
@@ -325,16 +331,22 @@ struct Options {
     uint32_t cq_blocks = 1;
     uint32_t timeout_seconds = 60;
     bool inject_error = false;
+    bam_async::ReaderOptions reader;
 };
+
+bool page_mode(Mode mode) { return mode == Mode::page || mode == Mode::page_verify; }
+bool verifies_data(Mode mode) { return mode == Mode::verify || mode == Mode::page_verify; }
 
 void usage()
 {
     std::cout << "nvm-async-io-bench --device /dev/libnvm0 [options]\n"
-              << "  --mode queue|saturation|verify   default: queue\n"
+              << "  --mode queue|saturation|verify|page|page-verify   default: queue\n"
               << "  --gpu N --nsid N --qps N --queue-depth N --requests N\n"
               << "  --window N                      limit in-flight requests per QP / DMA slots\n"
               << "  --cq-blocks 1|2 --lba N --pages N --timeout-seconds N\n"
-              << "  --reference FILE                required in verify mode\n"
+              << "  --reference FILE                required in verify and page-verify modes\n"
+              << "  --sq-mode direct|dedicated --sq-batch N --sq-wait-us N  (page modes)\n"
+              << "  --cache-slots N --cache-ways N --request-slots N        (page modes)\n"
               << "  --inject-error                  queue mode only\n"
               << "  Defaults: gpu=0 nsid=1 qps=1 queue-depth=16 requests=256 per QP\n"
               << "            cq-blocks=1 lba=0 pages=16 timeout-seconds=60\n";
@@ -378,6 +390,10 @@ Options parse(int argc, char** argv)
                 opts.mode = Mode::saturation;
             else if (value == "verify")
                 opts.mode = Mode::verify;
+            else if (value == "page")
+                opts.mode = Mode::page;
+            else if (value == "page-verify")
+                opts.mode = Mode::page_verify;
             else
                 throw std::runtime_error("Invalid mode: " + value);
         } else if (option == "--gpu")
@@ -400,6 +416,23 @@ Options parse(int argc, char** argv)
             opts.pages = number(value, option, 2, 65536);
         else if (option == "--timeout-seconds")
             opts.timeout_seconds = number(value, option, 1, 86400);
+        else if (option == "--sq-mode") {
+            if (value == "direct")
+                opts.reader.sq_mode = bam_async::SqMode::direct;
+            else if (value == "dedicated")
+                opts.reader.sq_mode = bam_async::SqMode::dedicated;
+            else
+                throw std::runtime_error("Invalid SQ mode: " + value);
+        } else if (option == "--sq-batch")
+            opts.reader.sq_batch = number(value, option, 1, 65535);
+        else if (option == "--sq-wait-us")
+            opts.reader.sq_wait_ns = number(value, option, 1, 1000000) * 1000;
+        else if (option == "--cache-slots")
+            opts.reader.cache_slots = number(value, option, 1, 65536);
+        else if (option == "--cache-ways")
+            opts.reader.cache_ways = number(value, option, 1, 32);
+        else if (option == "--request-slots")
+            opts.reader.request_count = number(value, option, 1, 1048576);
         else
             throw std::runtime_error("Unknown argument: " + option);
     }
@@ -407,8 +440,8 @@ Options parse(int argc, char** argv)
         throw std::runtime_error("--device is required");
     if (!power_of_two(opts.queue_depth))
         throw std::runtime_error("--queue-depth must be a power of two");
-    if ((opts.mode == Mode::verify) != !opts.reference.empty())
-        throw std::runtime_error("--reference is required in verify mode and only accepted in that mode");
+    if (verifies_data(opts.mode) != !opts.reference.empty())
+        throw std::runtime_error("--reference is required and only accepted in verify and page-verify modes");
     if (opts.inject_error && opts.mode != Mode::queue)
         throw std::runtime_error("--inject-error is available only in queue mode");
     return opts;
@@ -416,7 +449,7 @@ Options parse(int argc, char** argv)
 
 std::vector<uint32_t> read_reference(const Options& opts)
 {
-    if (opts.mode != Mode::verify)
+    if (!verifies_data(opts.mode))
         return {};
 
     const size_t bytes = static_cast<size_t>(opts.pages) * page_bytes;
@@ -565,6 +598,140 @@ bool report(const Options& opts, const Bench& bench, std::vector<uint64_t>& late
     return ok;
 }
 
+bool run_page_benchmark(Controller& ctrl, const cudaDeviceProp& props, const Options& opts,
+                        const std::vector<uint32_t>& reference)
+{
+    using namespace async_page_bench;
+    const uint32_t window = opts.window ? opts.window : 4;
+    const uint32_t workers = worker_groups * ctrl.n_qps;
+    bool dedicated = opts.reader.sq_mode == bam_async::SqMode::dedicated;
+    const uint32_t threads = ((ctrl.n_qps + opts.cq_blocks * 32 - 1) / (opts.cq_blocks * 32)) * 32;
+    uint32_t blocks = (ctrl.n_qps + threads - 1) / threads;
+    const uint32_t grid = (1 + uint32_t(dedicated) + worker_groups) * blocks;
+    int active = 0;
+    check_cuda(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&active, run_pages, threads, 0),
+               "Calculate cooperative page grid capacity");
+    if (grid > uint32_t(active) * props.multiProcessorCount)
+        throw std::runtime_error("Page producers and queue services do not fit in the cooperative grid");
+
+    bam_async::PageReader reader(ctrl, {{opts.lba, opts.pages}}, opts.reader);
+    const size_t outstanding = size_t(workers) * window;
+    auto requests = zeroed_device_array<Pending>(outstanding, opts.gpu);
+    auto destinations = createBuffer(outstanding * page_bytes, opts.gpu);
+    auto stats = zeroed_device_array<WorkerStats>(workers, opts.gpu);
+    auto remaining = createBuffer(sizeof(workers), opts.gpu);
+    check_cuda(cudaMemcpy(remaining.get(), &workers, sizeof(workers), cudaMemcpyHostToDevice),
+               "Initialize page worker count");
+    BufferPtr gold, latency;
+    uint32_t samples_per_worker = 0;
+    if (!reference.empty()) {
+        gold = createBuffer(reference.size() * sizeof(uint32_t), opts.gpu);
+        check_cuda(cudaMemcpy(gold.get(), reference.data(), reference.size() * sizeof(uint32_t), cudaMemcpyHostToDevice),
+                   "Upload reference pages");
+    }
+#ifdef BAM_IO_PROFILE
+    samples_per_worker = (opts.requests + sample_stride - 1) / sample_stride;
+    latency = zeroed_device_array<uint64_t>(size_t(workers) * samples_per_worker, opts.gpu);
+#endif
+    Workload work{reader.device_view(), static_cast<Pending*>(requests.get()),
+                  static_cast<uint8_t*>(destinations.get()), static_cast<const uint8_t*>(gold.get()),
+                  static_cast<WorkerStats*>(stats.get()), static_cast<uint64_t*>(latency.get()),
+                  static_cast<uint32_t*>(remaining.get()), opts.requests, opts.pages, window, samples_per_worker};
+    std::cout << "mode=" << (reference.empty() ? "page" : "page-verify")
+              << " actual_qps=" << ctrl.n_qps << " sq_depth=" << ctrl.h_qps[0]->sq.qs
+              << " cq_depth=" << ctrl.h_qps[0]->cq.qs << " cq_blocks=" << blocks
+              << " sq_blocks=" << (dedicated ? blocks : 0) << " app_blocks=" << worker_groups * blocks
+              << " threads_per_block=" << threads << " window_per_worker=" << window
+              << " cache_slots=" << opts.reader.cache_slots << " cache_ways=" << opts.reader.cache_ways
+              << " request_slots=" << opts.reader.request_count << " pages=" << opts.pages
+              << " sq_batch=" << opts.reader.sq_batch << " sq_wait_ns=" << opts.reader.sq_wait_ns
+              << std::endl;
+
+    std::signal(SIGINT, request_stop);
+    std::signal(SIGTERM, request_stop);
+    Event end;
+    Event start;
+    void* args[] = {&work, &blocks, &dedicated};
+    check_cuda(cudaLaunchCooperativeKernel(reinterpret_cast<const void*>(run_pages), grid, threads, args),
+               "Launch page I/O workload");
+    if (!wait_for_benchmark(ctrl, end.event, opts.timeout_seconds))
+        return false;
+    const double elapsed = end - start;
+
+    const auto audit = reader.audit();
+    std::vector<WorkerStats> worker_stats(workers);
+    check_cuda(cudaMemcpy(worker_stats.data(), stats.get(), workers * sizeof(WorkerStats), cudaMemcpyDeviceToHost),
+               "Read page worker results");
+    WorkerStats total{};
+    for (const auto& worker : worker_stats) {
+        total.hits += worker.hits;
+        total.pending += worker.pending;
+        total.completed += worker.completed;
+        total.busy += worker.busy;
+        total.queries += worker.queries;
+        total.failures += worker.failures;
+        total.mismatches += worker.mismatches;
+    }
+    uint64_t main = 0, extra = 0, published = 0, reclaimed = 0, sq_db = 0, cq_db = 0;
+    uint64_t errors = 0, peak_live = 0;
+    bool drained = true;
+#ifdef BAM_IO_PROFILE
+    uint64_t cq_checks = 0, cq_misses = 0, sq_wait = 0, max_wait = 0;
+#endif
+    for (const auto& q : audit.queues) {
+        main += q.main_cqes;
+        extra += q.extra_cqes;
+        published += q.sq_published;
+        reclaimed += q.sq_slots_reclaimed;
+        sq_db += q.sq_doorbells;
+        cq_db += q.cq_doorbells;
+        errors += q.device_errors;
+        peak_live = std::max<uint64_t>(peak_live, q.peak_loads);
+        drained &= !q.live_loads && !q.cancelled_loads && q.sq_published == q.main_cqes + q.extra_cqes &&
+                   q.sq_published == q.sq_slots_reclaimed;
+#ifdef BAM_IO_PROFILE
+        cq_checks += q.phase_checks;
+        cq_misses += q.phase_misses;
+        sq_wait += q.sq_ready_wait_ns;
+        max_wait = std::max(max_wait, q.sq_ready_wait_max_ns);
+#endif
+    }
+    const uint64_t merged = total.pending >= main ? total.pending - main : 0;
+    const bool ok = drained && main && main == extra && main <= total.pending &&
+                    total.completed == uint64_t(workers) * opts.requests &&
+                    total.hits + total.pending == total.completed && !total.failures && !total.mismatches &&
+                    !audit.live_requests && !audit.slot_references && !audit.held_cids &&
+                    !audit.protocol_error && !audit.device_drained && !errors;
+    std::cout << "completed=" << total.completed << " hits=" << total.hits << " merged=" << merged
+              << " busy=" << total.busy << " app_queries=" << total.queries << " failed=" << total.failures
+              << " mismatches=" << total.mismatches << '\n'
+              << "main=" << main << " extra=" << extra << " cqe=" << main + extra
+              << " sq_published=" << published << " sq_reclaimed=" << reclaimed
+              << " sq_doorbells=" << sq_db << " cq_doorbells=" << cq_db
+              << " max_cids_per_qp=" << peak_live << '\n'
+              << "held_cids=" << audit.held_cids << " live_requests=" << audit.live_requests
+              << " slot_references=" << audit.slot_references << " protocol_error=" << audit.protocol_error
+              << " device_errors=" << errors << '\n';
+    if (elapsed > 0) {
+        std::cout << "kernel_us=" << elapsed << " logical_iops=" << total.completed * 1e6 / elapsed
+                  << " physical_iops=" << published * 1e6 / elapsed << '\n';
+    }
+#ifdef BAM_IO_PROFILE
+    std::cout << "phase_checks=" << cq_checks << " phase_misses=" << cq_misses
+              << " mean_sq_ready_wait_ns=" << (published ? sq_wait / published : 0)
+              << " max_sq_ready_wait_ns=" << max_wait << '\n';
+    if (ok) {
+        std::vector<uint64_t> samples(size_t(workers) * samples_per_worker);
+        check_cuda(cudaMemcpy(samples.data(), latency.get(), samples.size() * sizeof(uint64_t), cudaMemcpyDeviceToHost),
+                   "Download page request latencies");
+        std::sort(samples.begin(), samples.end());
+        std::cout << "submit_to_consumed_p99_ns=" << samples[samples.size() - samples.size() / 100 - 1] << '\n';
+    }
+#endif
+    std::cout << (ok ? "PASS\n" : "FAIL\n");
+    return ok;
+}
+
 bool run(const Options& opts)
 {
     const auto reference = read_reference(opts);
@@ -590,6 +757,8 @@ bool run(const Options& opts)
     const uint32_t blocks_per_page = page_bytes / ctrl.blk_size;
     if (opts.lba >= ctrl.ns.size || uint64_t(opts.pages) * blocks_per_page > ctrl.ns.size - opts.lba)
         throw std::runtime_error("Read region exceeds the namespace");
+    if (page_mode(opts.mode))
+        return run_page_benchmark(ctrl, props, opts, reference);
 
     const auto& first = *ctrl.h_qps[0];
     const uint32_t sq_depth = first.sq.qs;

@@ -115,3 +115,46 @@ done
 确认两次 actual_qps 都是 256，分别对应 1 个 256 线程的 CQ block 和 2 个 128 线程的 CQ block。两次都保持一个 lane 对应一个 CQ，同时启动相同数量的生产者线程，生产者 block 同样按 1 或 2 个分组。对比 kernel_us、logical_iops、phase_checks、phase_misses，以及每 QP 每 64 个请求采样一次的 submit_to_terminal_p99_ns。P99 从主 READ 进入 SQ 提交路径前计到 CQ 处理终态，包含设备执行和轮询时间。phase_misses 统计遇到未就绪队首的次数，包括一轮已有收获后遇到的队首。驱动写入 CQE 的精确时间没有被采集。
 
 所有模式都逐 QP 校验物理命令、CQE、SQ 回收与逻辑完成计数，另在计时结束后扫描 CID 分配器和命令表确认没有泄漏。成功返回 0 并打印 PASS。若输出 FAIL 或超时，保留此轮日志和对应 SwarmIO 日志。
+
+## 完整页读取路径
+
+旧的 queue、saturation、verify 模式继续用来隔离测试物理队列。page 和 page-verify 通过公开的 BaM 异步页接口运行，同一个 kernel 内有专用 CQ lane 和发请求的应用 lane。dedicated 模式还为每个 SQ 分配一个专用发布 lane。
+
+### GPU 应用接入
+
+在主机端包含 include/async_io.h，使用一个新建的 Controller 和后备范围来创建 PageReader。每个 Range 定义起始 LBA 和页数。单控制器的映射与 BaM 的连续 range 一致，页号按每页包含的逻辑块数转换成 LBA。页大小默认为 4096 字节，超过一个 NVMe 内存页时按需生成 PRP2 或一级 PRP list。
+
+~~~cpp
+bam_async::ReaderOptions config;
+config.sq_mode = bam_async::SqMode::dedicated;
+bam_async::PageReader reader(controller, {{first_lba, page_count}}, config);
+auto device_reader = reader.device_view();
+~~~
+
+把 device_reader 按值传入应用的 cooperative kernel。每个 QP 恰好安排一个 lane 执行 run_cq(q)。dedicated 模式下额外安排一个 lane 执行 run_sq(q)。按 kernel 的 block 大小和资源用量约束 cooperative grid 的驻留容量。benchmark 的 run_pages 演示了这种角色分配。
+
+应用 lane 调用 async_read_page(range, page, dst, dst_capacity)。缓存命中当场复制并返回 Success。Pending 返回一个句柄，应用可以继续计算或提交其他页，稍后调用 check_and_load_page(handle)。同一页的在途请求共享底层读，各自保留独立的目标缓冲区，在句柄结束前保证目标有效。Busy 表示本次提交没有被接收，可以重试。Failed 表示参数、停止状态或设备错误。已经消费的句柄返回 InvalidHandle。句柄仅可交给发出它的 reader。
+
+普通提交预留一个 SQ 位置给后续 READ。主 READ 完成后，CQ lane 把加载放入该 QP 的附加 READ 待处理队列，并复用仍占用的 CID。在附加 READ 完成后发布页可读。每个实际缺页执行一条附加 READ，合并到同页的应用请求共用该次加载。缓存组内可淘汰无引用的干净页。持有待消费句柄时，缓存页保持固定。
+
+direct 模式由提交者尝试发布已连续就绪的 SQE，CQ lane 会补发遗留的连续区间。dedicated 模式由专用 SQ lane 在凑够 --sq-batch、等待达到 --sq-wait-us 或停止接收时写 doorbell。尚未就绪的 ticket 保留在发布边界之后。
+
+应用收尾时调用 stop_accepting()，继续查询并消费所有已经接收的句柄。服务 lane 排空后退出。同步 kernel 结束后可调用 reader.audit() 检查未归还 CID、请求记录和缓存引用，然后释放 reader 与 Controller。与 SwarmIO 联调时让 Controller 启用故障状态映射，host watchdog 申请排空后，CQ 服务在确认 CSTS.RDY 清零时完成尚未结束的失败请求。一个 reader 独占其 QP 和 DMA 槽，旧同步接口应使用独立的队列和缓存。
+
+### 在现有绑定下跑通页接口
+
+以下命令保持现有的 SwarmIO 和 libnvm 绑定。page 模式可在空盘上检查 API 和完成流程。设置较少的缓存槽和较多的后备页可以覆盖淘汰和 Busy 重试。page 模式不比对 payload。
+
+~~~bash
+for sq_mode in direct dedicated; do
+  sudo "$bench" --device "$device" --mode page \
+    --qps 32 --queue-depth 512 --window 4 --requests 2048 --pages 16 \
+    --cache-slots 8 --cache-ways 4 --request-slots 64 \
+    --sq-mode "$sq_mode" --sq-batch 32 --sq-wait-us 4 \
+    2>&1 | tee "$out/page-$sq_mode.log"
+done
+~~~
+
+这里的 --window 是每个应用 lane 的在途句柄上限。两组应用 lane 访问同一个页序列，每条请求拥有独立的目标槽。判通过程检查主和附加 READ 的完成数、物理提交与回收数，以及最终的 held_cids、live_requests 和 slot_references。hits 是直接命中的次数，merged 是合并到其他缺页加载的应用请求数。
+
+已通过独立方式准备好第 3 节的参考数据后，给上述命令加 --lba "$lba" --reference "$reference"，把模式改为 page-verify，bitwise 校验应用目标缓冲区。BAM_IO_PROFILE=ON 额外输出应用完成等待 P99、SQ ready 至发布的平均和最大等待、CQ phase 检查及其 miss。BAM_IO_PROFILE=OFF 用于吞吐对照。
