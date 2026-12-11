@@ -347,6 +347,7 @@ void usage()
               << "  --window N                      limit in-flight requests per application lane in page modes\n"
               << "                                  limit DMA slots per QP in queue/saturation/verify\n"
               << "  --threads N --block-threads N   throughput application lanes and CUDA block size\n"
+              << "  --io-bytes 512|4096             main READ size in throughput mode (default: 4096)\n"
               << "  --cq-blocks 1|2 --lba N --pages N --timeout-seconds N\n"
               << "  --reference FILE                required in verify and page-verify modes\n"
               << "  --sq-mode direct|dedicated --sq-batch N --sq-wait-us N  (page modes)\n"
@@ -418,7 +419,12 @@ Options parse(int argc, char** argv)
             opts.threads = number(value, option, 1, UINT32_MAX);
         else if (option == "--block-threads")
             opts.block_threads = number(value, option, 32, 1024);
-        else if (option == "--cq-blocks")
+        else if (option == "--io-bytes") {
+            const auto bytes = number(value, option, 512, page_bytes);
+            if (bytes != 512 && bytes != page_bytes)
+                throw std::runtime_error("--io-bytes must be 512 or 4096");
+            opts.reader.page_bytes = uint32_t(bytes);
+        } else if (option == "--cq-blocks")
             opts.cq_blocks = number(value, option, 1, 2);
         else if (option == "--lba")
             opts.lba = number(value, option, 0, UINT64_MAX);
@@ -465,6 +471,8 @@ Options parse(int argc, char** argv)
     } else {
         if (opts.threads || opts.block_threads != 64)
             throw std::runtime_error("--threads and --block-threads are available only in throughput mode");
+        if (opts.reader.page_bytes != page_bytes)
+            throw std::runtime_error("512 B reads are available only in throughput mode");
         if (opts.pages > 65536)
             throw std::runtime_error("--pages exceeds the limit for this mode");
     }
@@ -682,7 +690,7 @@ bool run_page_benchmark(Controller& ctrl, const cudaDeviceProp& props, const Opt
     bam_async::PageReader reader(ctrl, {{opts.lba, opts.pages}}, opts.reader);
     const size_t outstanding = size_t(workers) * window;
     auto requests = zeroed_device_array<Pending>(outstanding, opts.gpu);
-    auto destinations = createBuffer(outstanding * page_bytes, opts.gpu);
+    auto destinations = createBuffer(outstanding * opts.reader.page_bytes, opts.gpu);
     auto stats = zeroed_device_array<WorkerStats>(workers, opts.gpu);
     auto remaining = createBuffer(sizeof(workers), opts.gpu);
     check_cuda(cudaMemcpy(remaining.get(), &workers, sizeof(workers), cudaMemcpyHostToDevice),
@@ -706,6 +714,7 @@ bool run_page_benchmark(Controller& ctrl, const cudaDeviceProp& props, const Opt
     char gpu_pci[32]{};
     check_cuda(cudaDeviceGetPCIBusId(gpu_pci, sizeof(gpu_pci), opts.gpu), "Query benchmark GPU BDF");
     std::cout << "mode=" << (throughput ? "throughput" : reference.empty() ? "page" : "page-verify")
+              << " io_bytes=" << opts.reader.page_bytes << " lba_bytes=" << ctrl.blk_size
               << " gpu=" << opts.gpu << " gpu_pci=" << gpu_pci
               << " sq_mode=" << (layout.dedicated ? "dedicated" : "direct")
               << " actual_qps=" << ctrl.n_qps << " sq_depth=" << ctrl.h_qps[0]->sq.qs
@@ -824,14 +833,16 @@ bool run(const Options& opts)
     Controller ctrl(opts.device.c_str(), opts.nsid, opts.gpu, opts.queue_depth, opts.qps, true);
     if (!ctrl.n_qps)
         throw std::runtime_error("The controller created no queue pairs");
-    if (!ctrl.blk_size || page_bytes % ctrl.blk_size || !ctrl.page_size ||
-        ctrl.page_size % page_bytes || ctrl.ns.metadata_size) {
-        throw std::runtime_error("Requires metadata-free 4 KiB reads that fit within one controller page"
-                                 " (lba_bytes=" + std::to_string(ctrl.blk_size) +
+    const uint32_t io_bytes = page_mode(opts.mode) ? opts.reader.page_bytes : page_bytes;
+    if (!ctrl.blk_size || io_bytes % ctrl.blk_size || !ctrl.page_size ||
+        ctrl.page_size % io_bytes || ctrl.ns.metadata_size) {
+        throw std::runtime_error("Requires metadata-free reads in whole logical blocks that fit within one controller page"
+                                 " (io_bytes=" + std::to_string(io_bytes) +
+                                 " lba_bytes=" + std::to_string(ctrl.blk_size) +
                                  " controller_page_bytes=" + std::to_string(ctrl.page_size) +
                                  " metadata_bytes=" + std::to_string(ctrl.ns.metadata_size) + ")");
     }
-    const uint32_t blocks_per_page = page_bytes / ctrl.blk_size;
+    const uint32_t blocks_per_page = io_bytes / ctrl.blk_size;
     if (opts.lba >= ctrl.ns.size || uint64_t(opts.pages) * blocks_per_page > ctrl.ns.size - opts.lba)
         throw std::runtime_error("Read region exceeds the namespace");
     if (page_mode(opts.mode))

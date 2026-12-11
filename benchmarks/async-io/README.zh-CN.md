@@ -163,9 +163,11 @@ done
 
 throughput 模式测量完整异步读 API。GPU 应用线程通过 async_read_page() 发请求，通过 check_and_load_page() 消费句柄和复制页数据。专用 CQ 和可选的专用 SQ lane 不计入提交线程数。--threads 是实际启动并发起请求的 GPU 应用 lane 数。--block-threads 固定 CUDA block 大小，默认 64。--window 是每个应用 lane 的在途句柄上限，扫线程时保持固定。
 
-沿用之前 SwarmIO 单 DSA 吞吐测试的参数轴和统计口径。每轮固定主请求总数，每个线程点运行三次，按中位数报告。SQ 模式、每线程窗口、GPU、DSA、缓存大小和读区间在一个结果集内固定。每轮对 4 KiB 页使用确定性的伪随机排列，每个页最多读取一次。这样测到的是缺页读取吞吐，日志要求 hits=0、merged=0。旧 BaM 吞吐测试在 128 MiB 范围里重复每线程选定的 LBA，两组地址负载有差异。
+沿用之前 SwarmIO 单 DSA 吞吐测试的参数轴和统计口径。每轮固定主请求总数，每个线程点运行三次，按中位数报告。SQ 模式、每线程窗口、GPU、DSA、缓存槽数和每种粒度的读区间在一个结果集内固定。每轮对请求地址使用确定性的伪随机排列，每个地址最多读取一次。测试覆盖缺页读取，日志要求 hits=0、merged=0。旧 BaM 吞吐测试在 128 MiB 范围里重复每线程选定的 LBA，两组地址负载有差异。
 
-默认主请求总数是 1,048,576，覆盖 4 GiB 的唯一页。较小的实验盘或冒烟测试可以用 --ops 65536，此时覆盖 256 MiB。总请求数必须能被扫描中的每个线程数整除。空盘即可运行，测试保持只读。
+扫描脚本默认先测 512 B 再测 4 KiB。只测主要粒度时指定 --io-bytes 512。默认每轮 512 B 运行 4,194,304 个主请求，覆盖 2 GiB；4 KiB 运行 1,048,576 个主请求，覆盖 4 GiB。用 --ops 同时覆盖两种粒度的请求数，也可以用 --ops-512 和 --ops-4096 分别指定。每种粒度的总请求数必须能被扫描中的每个线程数整除。空盘即可运行，测试保持只读。
+
+在 512 B LBA 的 namespace 上，512 B 的主 READ 读 1 个逻辑块，4 KiB 的主 READ 读 8 个逻辑块。两种模式的附加 READ 都读 1 个逻辑块。512 B 测试需要 namespace 本身支持 512 B 逻辑块。
 
 ### 保持当前绑定并编译
 
@@ -188,6 +190,7 @@ bdf=0001:10:00.0
 ~~~bash
 sudo python3 benchmarks/async-io/run_throughput.py \
   --binary "$bench" --device "$device" --bdf "$bdf" \
+  --io-bytes 512,4096 \
   --threads 64,256,1024,4096 --qps 32 --queue-depths 512 \
   --ops 65536 --repeats 1 --out "results/async-single-smoke-$(date +%Y%m%d-%H%M%S)"
 ~~~
@@ -197,9 +200,10 @@ sudo python3 benchmarks/async-io/run_throughput.py \
 ~~~bash
 sudo python3 benchmarks/async-io/run_throughput.py \
   --binary "$bench" --device "$device" --bdf "$bdf" \
+  --io-bytes 512,4096 --ops-512 4194304 --ops-4096 1048576 \
   --threads 64,256,1024,4096,8192,16384,32768,65536 \
   --qps 32,64,128,256 --queue-depths 512 \
-  --window 1 --sq-mode dedicated --ops 1048576 --repeats 3 \
+  --window 1 --sq-mode dedicated --repeats 3 \
   --out "results/async-single-throughput-$(date +%Y%m%d-%H%M%S)"
 ~~~
 
@@ -208,9 +212,9 @@ sudo python3 benchmarks/async-io/run_throughput.py \
 | 文件 | 内容 |
 | --- | --- |
 | config.json | BaM HEAD、二进制哈希、SwarmIO 参数和扫描条件 |
-| trials.csv 与每轮日志 | 实际线程/QP/QD、逻辑和物理 IOPS、实际有完成的 QP 数、重试次数与资源回收 |
-| summary.csv | 每点的逻辑 IOPS 中位数和最小/最大值、物理 IOPS 中位数和有效带宽 |
-| geometry-summary.csv | 每个 QP/QD 的峰值线程数及首次达到该配置峰值 95% 的线程数 |
-| peak.json | 全部有效点的最高逻辑 IOPS 和对应配置、首次达到全局峰值 95% 的最小已测线程数，以及峰值是否落在扫描上界 |
+| trials.csv 与每轮日志 | READ 粒度、实际线程/QP/QD、逻辑和物理 IOPS、实际有完成的 QP 数、重试次数与资源回收 |
+| summary.csv | 分粒度和配置记录逻辑 IOPS 中位数和最小/最大值、物理 IOPS 中位数和有效带宽 |
+| geometry-summary.csv | 各粒度、QP/QD 下的峰值线程数及首次达到该配置峰值 95% 的线程数 |
+| peak.json | 按 512 B 和 4 KiB 分别报告最高逻辑 IOPS 和配置、达到该粒度峰值 95% 的最小已测线程数，以及峰值是否落在扫描上界 |
 
-主结果用逻辑 IOPS，等于应用完成的 4 KiB 页数除以 kernel 时长。物理 IOPS 单独统计主 READ 与附加 READ。GPU 无法让指定线程和 SQ/CQ 服务同时驻留时，该点记录为 capacity 并排除在峰值之外。日志会保留当前 block 几何可驻留的提交线程数上限。
+主结果用逻辑 IOPS，等于应用完成的请求数除以 kernel 时长。有效带宽按主 READ 粒度换算，物理 IOPS 单独统计主 READ 与附加 READ。GPU 无法让指定线程和 SQ/CQ 服务同时驻留时，该点记录为 capacity 并排除在峰值之外。日志会保留当前 block 几何可驻留的提交线程数上限。

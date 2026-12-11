@@ -20,7 +20,7 @@ from pathlib import Path
 
 PARAMETERS = Path("/sys/module/swarmio/parameters")
 SWARMIO_IDS = ("0x0c51", "0x0110")
-PAGE_BYTES = 4096
+DEFAULT_OPS = {512: 2**22, 4096: 2**20}
 MODULE_KNOBS = (
     "dsa_num_devs", "dsa_num_grps_per_dev", "dsa_num_wqs_per_grp",
     "dsa_num_engs_per_grp", "dsa_wq_sizes", "dsa_wq_priorities",
@@ -54,7 +54,10 @@ def parse_args(argv=None):
     parser.add_argument("--threads", type=numbers, default=[64, 256, 1024, 4096, 8192, 16384, 32768, 65536])
     parser.add_argument("--qps", type=numbers, default=[32, 128, 256])
     parser.add_argument("--queue-depths", type=numbers, default=[512])
-    parser.add_argument("--ops", type=positive, default=2**20, help="fixed logical 4 KiB reads per trial")
+    parser.add_argument("--io-bytes", type=numbers, default=[512, 4096], help="main READ sizes; 512 B runs first")
+    parser.add_argument("--ops", type=positive, help="fixed logical reads per trial for every selected size")
+    parser.add_argument("--ops-512", type=positive, help="override --ops for 512 B (default: 4194304)")
+    parser.add_argument("--ops-4096", type=positive, help="override --ops for 4 KiB (default: 1048576)")
     parser.add_argument("--repeats", type=positive, default=3)
     parser.add_argument("--peak-fraction", type=float, default=0.95)
     parser.add_argument("--block-threads", type=positive, default=64)
@@ -65,7 +68,7 @@ def parse_args(argv=None):
     parser.add_argument("--sq-mode", choices=("direct", "dedicated"), default="dedicated")
     parser.add_argument("--sq-batch", type=positive, default=32)
     parser.add_argument("--sq-wait-us", type=positive, default=4)
-    parser.add_argument("--timeout-seconds", type=positive, default=300)
+    parser.add_argument("--timeout-seconds", type=positive, default=600)
     parser.add_argument("--dry-run", action="store_true", help="print the matrix without accessing devices")
     args = parser.parse_args(argv)
     if args.gpu < 0 or not 0 <= args.lba < 2**64 or not 1 <= args.nsid < 2**32 - 1:
@@ -73,9 +76,15 @@ def parse_args(argv=None):
     if not re.fullmatch(r"[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]", args.bdf):
         parser.error("--bdf must be a full PCI address, for example 0001:10:00.0")
     args.bdf = args.bdf.lower()
-    if (not 2 <= args.ops <= 2**30 or any(args.ops % n for n in args.threads)
-            or not 0 < args.peak_fraction <= 1):
-        parser.error("--ops must be divisible by every thread count and in [2, 2^30]; peak fraction must be in (0, 1]")
+    if any(size not in DEFAULT_OPS for size in args.io_bytes):
+        parser.error("--io-bytes must select 512, 4096, or both")
+    args.ops_by_size = {size: getattr(args, f"ops_{size}") or args.ops or DEFAULT_OPS[size]
+                        for size in args.io_bytes}
+    for size, ops in args.ops_by_size.items():
+        if not 2 <= ops <= 2**30 or any(ops % n for n in args.threads):
+            parser.error(f"{size} B trial ops must be divisible by every thread count and in [2, 2^30]")
+    if not 0 < args.peak_fraction <= 1:
+        parser.error("--peak-fraction must be in (0, 1]")
     if max(args.qps) > 256 or any(d < 4 or d > 4096 or d & (d - 1) for d in args.queue_depths):
         parser.error("QP counts must be at most 256 and queue depths powers of two in [4, 4096]")
     if not 32 <= args.block_threads <= 1024 or args.block_threads % 32:
@@ -84,7 +93,7 @@ def parse_args(argv=None):
             or args.cache_slots % args.cache_ways or args.request_slots > 1048576
             or args.sq_batch > 65535 or args.sq_wait_us > 1000000 or args.timeout_seconds > 86400):
         parser.error("invalid benchmark resource configuration")
-    args.pages = 1 << (args.ops - 1).bit_length()
+    args.pages_by_size = {size: 1 << (ops - 1).bit_length() for size, ops in args.ops_by_size.items()}
     return args
 
 
@@ -110,11 +119,11 @@ def check_bound_instance(device, bdf):
     return params
 
 
-def command(args, qps, qd, threads):
+def command(args, size, qps, qd, threads):
     options = {
         "device": args.device, "mode": "throughput", "gpu": args.gpu, "nsid": args.nsid,
-        "lba": args.lba, "pages": args.pages, "qps": qps, "queue-depth": qd,
-        "threads": threads, "block-threads": args.block_threads, "requests": args.ops // threads,
+        "io-bytes": size, "lba": args.lba, "pages": args.pages_by_size[size], "qps": qps, "queue-depth": qd,
+        "threads": threads, "block-threads": args.block_threads, "requests": args.ops_by_size[size] // threads,
         "window": args.window, "cache-slots": args.cache_slots, "cache-ways": args.cache_ways,
         "request-slots": args.request_slots, "sq-mode": args.sq_mode, "sq-batch": args.sq_batch,
         "sq-wait-us": args.sq_wait_us, "timeout-seconds": args.timeout_seconds,
@@ -125,14 +134,14 @@ def command(args, qps, qd, threads):
     return cmd
 
 
-def rows_from_log(text, qps, qd, threads, ops, pages):
+def rows_from_log(text, size, qps, qd, threads, ops, pages):
     keys = ("mode=", "completed=", "main=", "held_cids=", "kernel_us=")
     values = dict(token.split("=", 1) for line in text.splitlines() if line.startswith(keys)
                   for token in line.split() if "=" in token)
     if "PASS" not in text.splitlines() or values.get("mode") != "throughput":
         raise ValueError("missing throughput PASS")
     expected = {
-        "actual_qps": qps, "sq_depth": qd, "cq_depth": qd, "app_threads": threads,
+        "io_bytes": size, "actual_qps": qps, "sq_depth": qd, "cq_depth": qd, "app_threads": threads,
         "pages": pages, "requests_per_worker": ops // threads,
         "completed": ops, "main": ops, "extra": ops, "cqe": 2 * ops,
         "sq_published": 2 * ops, "sq_reclaimed": 2 * ops,
@@ -142,6 +151,9 @@ def rows_from_log(text, qps, qd, threads, ops, pages):
     for key, want in expected.items():
         if int(values[key]) != want:
             raise ValueError(f"{key}={values[key]}, expected {want}")
+    lba_bytes = int(values["lba_bytes"])
+    if lba_bytes <= 0 or size % lba_bytes:
+        raise ValueError(f"{size} B READ does not cover an integer number of {lba_bytes} B logical blocks")
     elapsed = float(values["kernel_us"])
     logical = float(values["logical_iops"])
     physical = float(values["physical_iops"])
@@ -151,7 +163,7 @@ def rows_from_log(text, qps, qd, threads, ops, pages):
     if not (math.isclose(logical, 1e6 * ops / elapsed, rel_tol=1e-4)
             and math.isclose(physical, 2 * logical, rel_tol=1e-4)):
         raise ValueError("inconsistent logical and physical IOPS")
-    return dict(logical_iops=logical, physical_iops=physical, kernel_us=elapsed,
+    return dict(logical_iops=logical, physical_iops=physical, kernel_us=elapsed, lba_bytes=lba_bytes,
                 busy=int(values["busy"]), active_qps=int(values["active_qps"]),
                 max_cids_per_qp=int(values["max_cids_per_qp"]),
                 sq_doorbells=int(values["sq_doorbells"]), gpu_pci=values["gpu_pci"])
@@ -179,20 +191,20 @@ def point_metrics(trials, repeats):
     groups = {}
     for trial in trials:
         if trial["status"] == "ok":
-            key = trial["qps"], trial["queue_depth"], trial["threads"]
+            key = trial["io_bytes"], trial["qps"], trial["queue_depth"], trial["threads"]
             groups.setdefault(key, []).append(trial)
     results = []
-    for (qps, qd, threads), rows in sorted(groups.items()):
+    for (size, qps, qd, threads), rows in sorted(groups.items()):
         if len(rows) != repeats:
             continue
         rates = [item["logical_iops"] for item in rows]
         median = statistics.median(rates)
-        results.append(dict(qps=qps, queue_depth=qd, threads=threads, trials=len(rows),
+        results.append(dict(io_bytes=size, qps=qps, queue_depth=qd, threads=threads, trials=len(rows),
                             median_logical_iops=median, min_logical_iops=min(rates), max_logical_iops=max(rates),
                             median_physical_iops=statistics.median(item["physical_iops"] for item in rows),
                             median_active_qps=statistics.median(item["active_qps"] for item in rows),
                             median_busy=statistics.median(item["busy"] for item in rows),
-                            median_gib_s=median * PAGE_BYTES / 2**30))
+                            median_gib_s=median * size / 2**30))
     return results
 
 
@@ -219,30 +231,37 @@ def write_results(args, trials):
     write_csv(args.out / "summary.csv", points)
     shapes = {}
     for item in points:
-        shapes.setdefault((item["qps"], item["queue_depth"]), []).append(item)
+        shapes.setdefault((item["io_bytes"], item["qps"], item["queue_depth"]), []).append(item)
     per_shape = []
-    for (qps, qd), rows in sorted(shapes.items()):
+    for (size, qps, qd), rows in sorted(shapes.items()):
         top, knee, _ = pick_peak(rows, args.peak_fraction)
-        per_shape.append(dict(qps=qps, queue_depth=qd, best_threads=top["threads"],
+        per_shape.append(dict(io_bytes=size, qps=qps, queue_depth=qd, best_threads=top["threads"],
                               peak_logical_iops=top["median_logical_iops"],
                               first_near_peak_threads=knee["threads"],
                               largest_measured_threads=max(item["threads"] for item in rows)))
     write_csv(args.out / "geometry-summary.csv", per_shape)
-    report = dict(completed_points=len(points), threshold_fraction=args.peak_fraction)
-    if points:
-        top, knee, target = pick_peak(points, args.peak_fraction)
-        shape = shapes[(top["qps"], top["queue_depth"])]
-        report.update(highest=top, min_threads_at_fraction=knee, threshold_iops=target,
-                      at_largest_measured_threads=top["threads"] == max(item["threads"] for item in shape))
+    by_size = {}
+    for size in args.io_bytes:
+        rows = [item for item in points if item["io_bytes"] == size]
+        result = dict(completed_points=len(rows))
+        if rows:
+            top, knee, target = pick_peak(rows, args.peak_fraction)
+            shape = shapes[(size, top["qps"], top["queue_depth"])]
+            result.update(highest=top, min_threads_at_fraction=knee, threshold_iops=target,
+                          at_largest_measured_threads=top["threads"] == max(item["threads"] for item in shape))
+        by_size[str(size)] = result
+    report = dict(completed_points=len(points), threshold_fraction=args.peak_fraction, by_io_bytes=by_size)
+    if len(by_size) == 1:
+        report.update(next(iter(by_size.values())))
     (args.out / "peak.json").write_text(json.dumps(report, indent=2) + "\n")
     return report
 
 
 def run(args):
-    points = list(itertools.product(args.qps, args.queue_depths, args.threads))
+    points = list(itertools.product(args.io_bytes, args.qps, args.queue_depths, args.threads))
     if args.dry_run:
-        for qps, qd, threads in points:
-            print(f"{args.repeats}x {shlex.join(command(args, qps, qd, threads))}")
+        for size, qps, qd, threads in points:
+            print(f"{args.repeats}x {shlex.join(command(args, size, qps, qd, threads))}")
         return 0
 
     args.binary = args.binary.resolve(strict=True)
@@ -258,16 +277,17 @@ def run(args):
 
     trials = []
     try:
-        for qps, qd, threads in points:
-            cmd = command(args, qps, qd, threads)
+        for size, qps, qd, threads in points:
+            cmd = command(args, size, qps, qd, threads)
+            ops, pages = args.ops_by_size[size], args.pages_by_size[size]
             for repeat in range(1, args.repeats + 1):
                 if check_bound_instance(args.device, args.bdf) != params:
                     raise RuntimeError("SwarmIO module configuration changed during the sweep")
-                stem = f"t{threads}-qp{qps}-qd{qd}-run{repeat}"
+                stem = f"b{size}-t{threads}-qp{qps}-qd{qd}-run{repeat}"
                 log = args.out / (stem + ".log")
-                trial = dict(qps=qps, queue_depth=qd, threads=threads, repeat=repeat, log=log.name,
-                             status="interrupted")
-                print(f"{stem}: {args.ops} reads", flush=True)
+                trial = dict(io_bytes=size, qps=qps, queue_depth=qd, threads=threads, repeat=repeat,
+                             logical_ops=ops, pages=pages, log=log.name, status="interrupted")
+                print(f"{stem}: {ops} reads", flush=True)
                 trials.append(trial)
                 rc = launch(cmd, log)
                 contents = log.read_text(errors="replace")
@@ -279,7 +299,7 @@ def run(args):
                 if rc:
                     raise RuntimeError(f"Benchmark exited with {rc}; see {log}")
                 try:
-                    trial.update(rows_from_log(contents, qps, qd, threads, args.ops, args.pages))
+                    trial.update(rows_from_log(contents, size, qps, qd, threads, ops, pages))
                 except (KeyError, ValueError) as error:
                     raise RuntimeError(f"Invalid result in {log}: {error}") from error
                 trial["status"] = "ok"
@@ -287,16 +307,20 @@ def run(args):
     finally:
         report = write_results(args, trials)
 
-    if not report["completed_points"]:
-        raise RuntimeError("No complete throughput points")
-    top, knee = report["highest"], report["min_threads_at_fraction"]
-    print(f"Peak: {top['median_logical_iops']:,.0f} logical IOPS at "
-          f"{top['threads']} threads, {top['qps']} QP, QD {top['queue_depth']}")
-    print(f"First tested point reaching {args.peak_fraction:.1%}: {knee['threads']} threads, "
-          f"{knee['qps']} QP, QD {knee['queue_depth']}")
-    if report["at_largest_measured_threads"]:
-        print("Peak is at the highest measured thread count for its QP/QD; saturation is unconfirmed.")
-    return 0
+    missing = False
+    for size, result in report["by_io_bytes"].items():
+        if not result["completed_points"]:
+            print(f"{size} B: no complete throughput points", file=sys.stderr)
+            missing = True
+            continue
+        top, knee = result["highest"], result["min_threads_at_fraction"]
+        print(f"{size} B peak: {top['median_logical_iops']:,.0f} logical IOPS at "
+              f"{top['threads']} threads, {top['qps']} QP, QD {top['queue_depth']}")
+        print(f"{size} B first point reaching {args.peak_fraction:.1%}: {knee['threads']} threads, "
+              f"{knee['qps']} QP, QD {knee['queue_depth']}")
+        if result["at_largest_measured_threads"]:
+            print(f"{size} B peak is at the largest measured thread count for its QP/QD; saturation is unconfirmed.")
+    return 1 if missing else 0
 
 
 def interrupt(_signum, _frame):
