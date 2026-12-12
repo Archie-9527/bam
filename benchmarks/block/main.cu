@@ -463,8 +463,19 @@ int main(int argc, char** argv) {
         }
 
 #ifdef BAM_IO_PROFILE
+        if (settings.ioProfileSqBreakdown) {
+            for (const auto* ctrl : ctrls) {
+                if (ctrl->n_qps != settings.numQueues)
+                    throw std::runtime_error("SQ breakdown requires the requested QP count");
+                for (uint32_t q = 0; q < ctrl->n_qps; ++q)
+                    if (ctrl->h_qps[q]->sq.qs != settings.queueDepth ||
+                        ctrl->h_qps[q]->cq.qs != settings.queueDepth)
+                        throw std::runtime_error("SQ breakdown requires the requested SQ and CQ depths");
+            }
+        }
         BlockIoProfile profile(ctrls, settings.cudaDevice, settings.ioProfileSkip,
-                               settings.ioProfileTickets, settings.ioProfileStride, settings.ioProfileMmio);
+                               settings.ioProfileTickets, settings.ioProfileStride, settings.ioProfileMmio,
+                               settings.ioProfileSqBreakdown);
 #elif defined(LATENCY_BREAKDOWN)
         uint64_t n_total_reqs = n_submitters * settings.numReqs;
         ulonglong4* clks;

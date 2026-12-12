@@ -11,6 +11,8 @@ struct BamIoSample {
     uint64_t cq_phase_misses;
     uint64_t cq_other_cids;
     uint64_t sq_tail_lock_waits;
+    uint64_t sq_tail_lock_attempts;
+    uint64_t sq_tail_lock_failures;
     uint32_t ticket;
     uint32_t cq_status;
     bool extra_read;
@@ -40,6 +42,7 @@ struct BamIoProfileView {
     uint32_t ticket_count;
     uint32_t stride;
     uint32_t samples_per_queue;
+    uint64_t* sq_ready_ns;
 };
 
 inline __device__ uint64_t bam_io_timestamp()
@@ -105,6 +108,17 @@ struct BamIoProbe {
     inline __device__ bool records_publication(uint32_t first, uint32_t end) const
     {
         return first < view->first_ticket + view->ticket_count && end > view->first_ticket;
+    }
+
+    inline __device__ void record_sq_ready(uint32_t ticket)
+    {
+        const uint32_t end = view->first_ticket + view->ticket_count;
+        if (ticket >= end)
+            return;
+        const uint64_t stamp = bam_io_timestamp();
+        view->sq_ready_ns[uint64_t{queue_index} * end + ticket] = stamp;
+        if (sampled)
+            sample.sqe_ready_ns = stamp;
     }
 
     inline __device__ uint64_t doorbell_index(uint32_t end) const

@@ -235,6 +235,26 @@ A single-controller run opens `/dev/libnvm0` by default. Use
 `/sys/class/misc/libnvmN/device` to match the character device to its PCI address
 before running the benchmark, which resets the selected controller.
 
+`--io_profile_sq_breakdown=true` adds SQ predecessor and publisher delay
+statistics to `<prefix>-run.csv` and per-ticket timestamps to
+`<prefix>-requests.csv`. The first interval ends when all earlier tickets
+and the sampled ticket are ready. The second interval ends at the GPU
+timestamp immediately before the SQ doorbell. The recorder also counts
+tail-lock attempts, failed atomic attempts, and held-lock observations for
+the sampled requests. The host calculates percentiles from raw samples.
+
+For a single-DSA comparison with the async benchmark, use the same GPU,
+SwarmIO device, 512 B reads, 256 QPs, QD 512, 128 threads per block and
+4,128,768 logical reads. Use 24,576 application threads with 168 reads
+per thread for this benchmark, then 3,072 threads and an eight-request
+window for the async run. Both have an application-side concurrency
+limit of 24,576 requests. A 32,768-ticket profile window per QP covers
+up to 16,128 main and 16,128 follow-up reads per QP in this configuration.
+The original benchmark repeats one LBA per thread and the async benchmark
+uses unique pages and copies completed data to application buffers. Keep
+these workload differences with the reported results. Measure throughput
+in separate runs with the diagnostic instrumentation off.
+
 `--io_profile_skip` sets the starting SQ ticket of the timing window per
 queue (default 0), `--io_profile_tickets` sets its length (default 8192),
 and `--io_profile_stride` samples one ticket per group of that size

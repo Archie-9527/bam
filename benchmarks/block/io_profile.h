@@ -4,13 +4,31 @@
 #include <bam_io_profile.h>
 #include <buffer.h>
 #include <ctrl.h>
+#include <algorithm>
 #include <fstream>
 #include <limits>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 class BlockIoProfile {
+    struct SqDelayStats {
+        std::vector<uint64_t> samples;
+
+        void write(std::ostream& out)
+        {
+            if (samples.empty()) {
+                out << ",0,0,0";
+                return;
+            }
+            std::sort(samples.begin(), samples.end());
+            const auto percentile = [&](size_t p) { return samples[(samples.size() * p + 99) / 100 - 1]; };
+            const double sum = std::accumulate(samples.begin(), samples.end(), 0.0);
+            out << ',' << sum / samples.size() << ',' << percentile(50) << ',' << percentile(99);
+        }
+    };
+
     struct Queue {
         size_t controller;
         uint16_t qid;
@@ -22,7 +40,7 @@ class BlockIoProfile {
     std::vector<Queue> queues;
     uint64_t histogram_size = 0;
     BufferPtr samples, publish_times, doorbells, histogram_offsets, controller_offsets, gpu_view;
-    BufferPtr sq_mmio, cq_mmio;
+    BufferPtr sq_mmio, cq_mmio, sq_ready;
     BamIoProfileView view{};
 
     template <typename T>
@@ -78,7 +96,8 @@ class BlockIoProfile {
 
 public:
     BlockIoProfile(const std::vector<Controller*>& ctrls, uint32_t gpu,
-                   uint32_t first_ticket, uint32_t ticket_count, uint32_t stride, bool time_mmio)
+                   uint32_t first_ticket, uint32_t ticket_count, uint32_t stride, bool time_mmio,
+                   bool sq_breakdown = false)
     {
         std::vector<uint32_t> ctrl_offsets;
         std::vector<uint64_t> hist_offsets;
@@ -111,6 +130,11 @@ public:
         view.samples = static_cast<BamIoSample*>(samples.get());
         view.publish_ns = static_cast<uint64_t*>(publish_times.get());
         view.doorbell_counts = static_cast<unsigned long long*>(doorbells.get());
+        if (sq_breakdown) {
+            const size_t end = uint64_t{first_ticket} + ticket_count;
+            sq_ready = allocate<uint64_t>(queues.size() * end, gpu);
+            view.sq_ready_ns = static_cast<uint64_t*>(sq_ready.get());
+        }
         if (time_mmio) {
             sq_mmio = allocate<BamIoDoorbellSample>(queues.size() * ticket_count, gpu);
             cq_mmio = allocate<BamIoDoorbellSample>(queues.size() * ticket_count, gpu);
@@ -132,6 +156,10 @@ public:
         auto times = read_buffer(view.publish_ns, queues.size() * view.ticket_count);
         const auto records = read_buffer(view.samples, queues.size() * view.samples_per_queue);
         const auto counts = read_buffer(view.doorbell_counts, histogram_size);
+        const size_t ready_end = uint64_t{view.first_ticket} + view.ticket_count;
+        std::vector<uint64_t> ready_prefix;
+        if (view.sq_ready_ns)
+            ready_prefix = read_buffer(view.sq_ready_ns, queues.size() * ready_end);
         uint64_t total_doorbells = 0;
         uint64_t published_sqes = 0;
         for (const Queue& queue : queues) {
@@ -147,14 +175,35 @@ public:
         auto req_out = output_csv(prefix + "-requests.csv");
         req_out << "controller,qid,ticket,read_kind,cq_status,cqe_checks,cqe_phase_misses,cqe_other_cids,"
                    "cq_poll_ns,sq_slot_wait_ns,sqe_write_ns,sq_publish_wait_ns,sq_tail_lock_waits,"
-                   "ticket_start_ns,slot_ready_ns,sqe_ready_ns,sq_doorbell_ns\n";
+                   "ticket_start_ns,slot_ready_ns,sqe_ready_ns,sq_doorbell_ns";
+        if (view.sq_ready_ns)
+            req_out << ",sq_tail_lock_attempts,sq_tail_lock_failures,sq_prefix_ready_ns,"
+                       "sq_predecessor_wait_ns,sq_publisher_wait_ns";
+        req_out << '\n';
         auto db_out = output_csv(prefix + "-doorbells.csv");
         db_out << "controller,qid,sq_depth,sqes_per_doorbell,doorbell_count\n";
         size_t sample_count = 0;
+        uint64_t lock_attempts = 0, lock_failures = 0, lock_waits = 0, predecessor_samples = 0;
+        SqDelayStats total_delay, predecessor_delay, publisher_delay;
 
         for (size_t q = 0; q < queues.size(); ++q) {
             const Queue& queue = queues[q];
             const size_t time_base = q * view.ticket_count;
+            const size_t ready_base = q * ready_end;
+            if (view.sq_ready_ns) {
+                uint64_t prefix = 0;
+                bool missing = false;
+                for (size_t i = 0; i < ready_end; ++i) {
+                    auto& ready = ready_prefix[ready_base + i];
+                    if (!ready) {
+                        missing = true;
+                        continue;
+                    }
+                    if (missing)
+                        throw std::runtime_error("I/O profile is missing a predecessor SQE timestamp");
+                    ready = prefix = std::max(prefix, ready);
+                }
+            }
             uint64_t next_publication = 0;
             // Each batch timestamp was stored at its last ticket. Fill the
             // earlier entries of that batch by walking backward.
@@ -187,7 +236,22 @@ public:
                         << sample.cq_poll_ns << ',' << sample.slot_ready_ns - sample.ticket_start_ns << ','
                         << sample.sqe_ready_ns - sample.slot_ready_ns << ',' << publication - sample.sqe_ready_ns
                         << ',' << sample.sq_tail_lock_waits << ',' << sample.ticket_start_ns << ','
-                        << sample.slot_ready_ns << ',' << sample.sqe_ready_ns << ',' << publication << '\n';
+                        << sample.slot_ready_ns << ',' << sample.sqe_ready_ns << ',' << publication;
+                if (view.sq_ready_ns) {
+                    const uint64_t prefix = ready_prefix[ready_base + sample.ticket];
+                    if (prefix < sample.sqe_ready_ns || publication < prefix)
+                        throw std::runtime_error("I/O profile sample has an unordered SQ prefix timestamp");
+                    lock_attempts += sample.sq_tail_lock_attempts;
+                    lock_failures += sample.sq_tail_lock_failures;
+                    lock_waits += sample.sq_tail_lock_waits;
+                    predecessor_samples += prefix != sample.sqe_ready_ns;
+                    total_delay.samples.push_back(publication - sample.sqe_ready_ns);
+                    predecessor_delay.samples.push_back(prefix - sample.sqe_ready_ns);
+                    publisher_delay.samples.push_back(publication - prefix);
+                    req_out << ',' << sample.sq_tail_lock_attempts << ',' << sample.sq_tail_lock_failures
+                            << ',' << prefix << ',' << prefix - sample.sqe_ready_ns << ',' << publication - prefix;
+                }
+                req_out << '\n';
                 ++sample_count;
             }
 
@@ -212,11 +276,25 @@ public:
 
         auto run_out = output_csv(prefix + "-run.csv");
         run_out << "threads,block_size,block_leader,io_bytes,qps,logical_reads,extra_reads,"
-                   "published_sqes,sq_doorbells,sampled_reads,ticket_skip,ticket_window,sample_stride,elapsed_us\n";
+                   "published_sqes,sq_doorbells,sampled_reads,ticket_skip,ticket_window,sample_stride,elapsed_us";
+        if (view.sq_ready_ns)
+            run_out << ",sample_sq_tail_lock_attempts,sample_sq_tail_lock_failures,sample_sq_tail_lock_waits,"
+                       "sq_predecessor_wait_samples,sq_ready_to_db_mean_ns,sq_ready_to_db_p50_ns,"
+                       "sq_ready_to_db_p99_ns,sq_predecessor_wait_mean_ns,sq_predecessor_wait_p50_ns,"
+                       "sq_predecessor_wait_p99_ns,sq_publisher_wait_mean_ns,sq_publisher_wait_p50_ns,"
+                       "sq_publisher_wait_p99_ns";
+        run_out << '\n';
         run_out << threads << ',' << block_size << ',' << block_leader << ',' << io_size << ',' << queues.size()
                 << ',' << logical_reads << ',' << extra_reads << ',' << published_sqes << ',' << total_doorbells
                 << ',' << sample_count << ',' << view.first_ticket << ',' << view.ticket_count
-                << ',' << view.stride << ',' << elapsed_us << '\n';
+                << ',' << view.stride << ',' << elapsed_us;
+        if (view.sq_ready_ns) {
+            run_out << ',' << lock_attempts << ',' << lock_failures << ',' << lock_waits << ',' << predecessor_samples;
+            total_delay.write(run_out);
+            predecessor_delay.write(run_out);
+            publisher_delay.write(run_out);
+        }
+        run_out << '\n';
         run_out.close();
     }
 };

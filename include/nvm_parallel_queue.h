@@ -331,7 +331,7 @@ uint16_t sq_enqueue(nvm_queue_t* sq, nvm_cmd_t* cmd, cuda::atomic<uint64_t, cuda
         queue_loc[i] = cmd_[i];
     }
 #ifdef BAM_IO_PROFILE
-    if (sampled)
+    if (sampled && !probe->view->sq_ready_ns)
         probe->sample.sqe_ready_ns = bam_io_timestamp();
 #endif
 
@@ -356,6 +356,10 @@ uint16_t sq_enqueue(nvm_queue_t* sq, nvm_cmd_t* cmd, cuda::atomic<uint64_t, cuda
     if (pc_tail) {
         *cur_pc_tail = pc_tail->load(cuda::std::memory_order_relaxed);
     }
+#ifdef BAM_IO_PROFILE
+    if (probe && probe->view->sq_ready_ns)
+        probe->record_sq_ready(ticket);
+#endif
     sq->tail_mark[pos].val.store(LOCKED, cuda::std::memory_order_release);
     /*     while (((pos+1) & sq->qs_minus_1) == (sq->head.load(cuda::std::memory_order_acquire) & (sq->qs_minus_1))) { */
 /* #if defined(__CUDACC__) && (__CUDA_ARCH__ >= 700 || !defined(__CUDA_ARCH__)) */
@@ -370,6 +374,12 @@ uint16_t sq_enqueue(nvm_queue_t* sq, nvm_cmd_t* cmd, cuda::atomic<uint64_t, cuda
         bool new_cont = sq->tail_lock.load(cuda::std::memory_order_relaxed) == LOCKED;
         if (!new_cont) {
             new_cont = sq->tail_lock.fetch_or(LOCKED, cuda::std::memory_order_acquire) == LOCKED;
+#ifdef BAM_IO_PROFILE
+            if (sampled && probe->view->sq_ready_ns) {
+                ++probe->sample.sq_tail_lock_attempts;
+                probe->sample.sq_tail_lock_failures += new_cont;
+            }
+#endif
             if(!new_cont) {
                 uint32_t cur_tail = sq->tail.load(cuda::std::memory_order_relaxed);
 
