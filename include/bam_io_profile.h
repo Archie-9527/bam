@@ -30,6 +30,15 @@ struct BamIoSample {
     uint64_t sq_lock_scan_ns;
     uint64_t sq_lock_to_db_ns;
     uint64_t sq_mmio_instruction_ns;
+    uint64_t sqe_copy_ns;
+    uint64_t cq_mmio_samples;
+    uint64_t cq_mmio_ns;
+};
+
+struct BamSqThreadStats {
+    uint64_t construct_samples;
+    uint64_t construct_ns;
+    uint32_t paths;
 };
 
 struct BamIoMmioTiming {
@@ -56,7 +65,7 @@ struct BamIoProfileView {
     uint32_t stride;
     uint32_t samples_per_queue;
     uint64_t* sq_ready_ns;
-    uint32_t* sq_thread_paths;
+    BamSqThreadStats* sq_threads;
 };
 
 inline __device__ uint64_t bam_io_timestamp()

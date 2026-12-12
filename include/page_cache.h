@@ -571,7 +571,7 @@ struct page_cache_d_t {
 __device__ void read_data(page_cache_d_t* pc, QueuePair* qp, const uint64_t starting_lba, const uint64_t n_blocks, const unsigned long long pc_entry
 #ifdef BAM_IO_PROFILE
                                  , const BamIoProfileView* profile = nullptr, uint32_t profile_queue = 0,
-                                 uint32_t* thread_sq_paths = nullptr
+                                 uint32_t* thread_sq_paths = nullptr, uint64_t* construct_time = nullptr
 #endif
                           );
 __device__ void write_data(page_cache_d_t* pc, QueuePair* qp, const uint64_t starting_lba, const uint64_t n_blocks, const unsigned long long pc_entry);
@@ -2131,7 +2131,8 @@ inline __device__ void enqueue_second(page_cache_d_t* pc, QueuePair* qp, const u
  */
 inline __device__ void read_data(page_cache_d_t* pc, QueuePair* qp, const uint64_t starting_lba, const uint64_t n_blocks, const unsigned long long pc_entry
 #ifdef BAM_IO_PROFILE
-                                 , const BamIoProfileView* profile, uint32_t profile_queue, uint32_t* thread_sq_paths
+                                 , const BamIoProfileView* profile, uint32_t profile_queue, uint32_t* thread_sq_paths,
+                                 uint64_t* construct_time
 #endif
                                  ) {
     //uint64_t starting_lba = starting_byte >> qp->block_size_log;
@@ -2146,6 +2147,9 @@ inline __device__ void read_data(page_cache_d_t* pc, QueuePair* qp, const uint64
     uint16_t cid = get_cid(&(qp->sq));
     ////printf("cid: %u\n", (unsigned int) cid);
 
+#ifdef BAM_IO_PROFILE
+    const uint64_t construct_ns = construct_time ? bam_io_timestamp() : 0;
+#endif
 
     nvm_cmd_header(&cmd, cid, NVM_IO_READ, qp->nvmNamespace);
     uint64_t prp1 = pc->prp1[pc_entry];
@@ -2157,6 +2161,8 @@ inline __device__ void read_data(page_cache_d_t* pc, QueuePair* qp, const uint64
     nvm_cmd_rw_blks(&cmd, starting_lba, n_blocks);
 #ifdef BAM_IO_PROFILE
     BamIoProbe main_probe{profile, profile_queue};
+    if (construct_time)
+        *construct_time += bam_io_timestamp() - construct_ns;
     main_probe.thread_sq_paths = thread_sq_paths;
     BamIoProbe* probe = profile ? &main_probe : nullptr;
     uint16_t sq_pos = sq_enqueue(&qp->sq, &cmd, nullptr, nullptr, probe);

@@ -329,11 +329,16 @@ uint16_t sq_enqueue(nvm_queue_t* sq, nvm_cmd_t* cmd, cuda::atomic<uint64_t, cuda
     //queue_loc->dword[11] = cmd->dword[11];
     //queue_loc->dword[12] = cmd->dword[12];
 
+#ifdef BAM_IO_PROFILE
+    const uint64_t copy_ns = time_lock ? bam_io_timestamp() : 0;
+#endif
 #pragma unroll
     for (uint32_t i = 0; i < 64/sizeof(copy_type); i++) {
         queue_loc[i] = cmd_[i];
     }
 #ifdef BAM_IO_PROFILE
+    if (time_lock)
+        probe->sample.sqe_copy_ns = bam_io_timestamp() - copy_ns;
     if (sampled && !probe->view->sq_ready_ns)
         probe->sample.sqe_ready_ns = bam_io_timestamp();
 #endif
@@ -685,9 +690,14 @@ void cq_dequeue(nvm_queue_t* cq, uint16_t pos, nvm_queue_t* sq, uint32_t loc_ = 
 
                     //*(cq->db) = new_db;
 #ifdef BAM_IO_PROFILE
-                    if (probe && probe->view->cq_mmio && probe->records_publication(cur_head, new_head))
+                    const bool sample_mmio = probe && probe->sampled && probe->thread_sq_paths;
+                    if (sample_mmio || (probe && probe->view->cq_mmio && probe->records_publication(cur_head, new_head))) {
                         mmio = bam_io_timed_doorbell(cq->db, new_db);
-                    else
+                        if (sample_mmio) {
+                            ++probe->sample.cq_mmio_samples;
+                            probe->sample.cq_mmio_ns += mmio.after_ns - mmio.before_ns;
+                        }
+                    } else
 #endif
                         asm volatile ("st.mmio.relaxed.sys.global.u32 [%0], %1;" :: "l"(cq->db),"r"(new_db) : "memory");
 
@@ -700,7 +710,7 @@ void cq_dequeue(nvm_queue_t* cq, uint16_t pos, nvm_queue_t* sq, uint32_t loc_ = 
                 }
                 cq->head_lock.store(UNLOCKED, cuda::std::memory_order_release);
 #ifdef BAM_IO_PROFILE
-                if (mmio.before_ns != 0)
+                if (mmio.before_ns != 0 && probe->view->cq_mmio && probe->records_publication(cur_head, cur_head + head_move_count))
                     probe->record_cq_doorbell(cur_head, cur_head + head_move_count, mmio);
 #endif
             }
@@ -748,6 +758,10 @@ void cq_dequeue(nvm_queue_t* cq, uint16_t pos, nvm_queue_t* sq, uint32_t loc_ = 
     } while(true);
 
     cq->pos_locks[pos].val.store(0, cuda::std::memory_order_release);
+#ifdef BAM_IO_PROFILE
+    if (probe && probe->sampled && probe->sample.cq_mmio_samples)
+        probe->view->samples[probe->sample_index] = probe->sample;
+#endif
 }
 
 //#ifndef __CUDACC__
