@@ -40,7 +40,8 @@ class BlockIoProfile {
     std::vector<Queue> queues;
     uint64_t histogram_size = 0;
     BufferPtr samples, publish_times, doorbells, histogram_offsets, controller_offsets, gpu_view;
-    BufferPtr sq_mmio, cq_mmio, sq_ready;
+    BufferPtr sq_mmio, cq_mmio, sq_ready, sq_paths;
+    size_t lock_threads = 0;
     BamIoProfileView view{};
 
     template <typename T>
@@ -94,10 +95,56 @@ class BlockIoProfile {
         }
     }
 
+    void write_sq_lock(const std::string& prefix, const std::vector<BamIoSample>& records) const
+    {
+        const auto thread_paths = read_buffer(view.sq_thread_paths, lock_threads);
+        auto out = output_csv(prefix + "-sq-lock.csv");
+        out << "path,threads_with_path,threads_exclusive,sampled_sqes,mean_mark_to_return_ns,"
+               "sampled_lock_attempts,sampled_lock_failures,sampled_lock_wait_rounds,"
+               "sampled_productive_locks,sampled_empty_locks,mean_lock_to_scan_end_ns,"
+               "mean_lock_to_db_ns,mean_mmio_instruction_ns\n";
+        const BamSqLockPath paths[] = {bam_sq_lock_acquired, bam_sq_lock_peer_immediate, bam_sq_lock_peer_polled};
+        const char* names[] = {"acquired", "peer_immediate", "peer_polled"};
+        for (unsigned i = 0; i < 3; ++i) {
+            const auto path = paths[i];
+            uint64_t threads = 0, exclusive = 0, samples = 0, mark = 0;
+            uint64_t attempts = 0, failures = 0, waits = 0, productive = 0, empty = 0;
+            uint64_t scan = 0, doorbell = 0, mmio = 0;
+            for (const uint32_t flags : thread_paths) {
+                threads += (flags & path) != 0;
+                // Classify each thread once: ever acquired, otherwise ever polled, otherwise immediate.
+                const auto category = (flags & bam_sq_lock_acquired) ? bam_sq_lock_acquired :
+                                      (flags & bam_sq_lock_peer_polled) ? bam_sq_lock_peer_polled :
+                                      (flags & bam_sq_lock_peer_immediate) ? bam_sq_lock_peer_immediate : 0u;
+                exclusive += category == path;
+            }
+            for (const auto& sample : records) {
+                if (!sample.completed || sample.sq_lock_path != path)
+                    continue;
+                ++samples;
+                mark += sample.sq_mark_to_return_ns;
+                attempts += sample.sq_tail_lock_attempts;
+                failures += sample.sq_tail_lock_failures;
+                waits += sample.sq_tail_lock_waits;
+                productive += sample.sq_productive_locks;
+                empty += sample.sq_empty_locks;
+                scan += sample.sq_lock_scan_ns;
+                doorbell += sample.sq_lock_to_db_ns;
+                mmio += sample.sq_mmio_instruction_ns;
+            }
+            const auto mean = [](uint64_t sum, uint64_t count) { return count ? double(sum) / count : 0.; };
+            out << names[i] << ',' << threads << ',' << exclusive << ',' << samples << ',' << mean(mark, samples)
+                << ',' << attempts << ',' << failures << ',' << waits << ',' << productive << ',' << empty
+                << ',' << mean(scan, productive) << ',' << mean(doorbell, productive) << ',' << mean(mmio, productive)
+                << '\n';
+        }
+    }
+
 public:
     BlockIoProfile(const std::vector<Controller*>& ctrls, uint32_t gpu,
                    uint32_t first_ticket, uint32_t ticket_count, uint32_t stride, bool time_mmio,
-                   bool sq_breakdown = false)
+                   bool sq_breakdown = false, size_t sq_lock_threads = 0)
+        : lock_threads(sq_lock_threads)
     {
         std::vector<uint32_t> ctrl_offsets;
         std::vector<uint64_t> hist_offsets;
@@ -134,6 +181,10 @@ public:
             const size_t end = uint64_t{first_ticket} + ticket_count;
             sq_ready = allocate<uint64_t>(queues.size() * end, gpu);
             view.sq_ready_ns = static_cast<uint64_t*>(sq_ready.get());
+        }
+        if (lock_threads) {
+            sq_paths = allocate<uint32_t>(lock_threads, gpu);
+            view.sq_thread_paths = static_cast<uint32_t*>(sq_paths.get());
         }
         if (time_mmio) {
             sq_mmio = allocate<BamIoDoorbellSample>(queues.size() * ticket_count, gpu);
@@ -264,6 +315,8 @@ public:
         }
         req_out.close();
         db_out.close();
+        if (view.sq_thread_paths)
+            write_sq_lock(prefix, records);
 
         if (view.sq_mmio) {
             auto latency_out = output_csv(prefix + "-doorbell-latency.csv");

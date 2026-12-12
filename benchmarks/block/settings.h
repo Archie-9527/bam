@@ -63,6 +63,7 @@ struct Settings
     uint64_t        ioProfileTickets;
     bool            ioProfileMmio;
     bool            ioProfileSqBreakdown;
+    bool            ioProfileSqLock;
 #endif
     Settings();
     void parseArguments(int argc, char** argv);
@@ -407,6 +408,7 @@ void Settings::parseArguments(int argc, char** argv)
         {259, OptionPtr(new Range(ioProfileTickets, 1, UINT32_MAX, "io_profile_tickets", "Number of SQ tickets per queue in the timing window", "8192"))},
         {260, OptionPtr(new Option<bool>(ioProfileMmio, "bool", "io_profile_mmio", "Time SQ and CQ doorbell MMIO writes in the profiling window", "false"))},
         {261, OptionPtr(new Option<bool>(ioProfileSqBreakdown, "bool", "io_profile_sq_breakdown", "Split SQ publish latency into predecessor and publisher wait", "false"))},
+        {262, OptionPtr(new Option<bool>(ioProfileSqLock, "bool", "io_profile_sq_lock", "Profile SQ tail-lock paths and publication times", "false"))},
 #endif
     };
 
@@ -515,6 +517,7 @@ Settings::Settings()
     ioProfileTickets = 8192;
     ioProfileMmio = false;
     ioProfileSqBreakdown = false;
+    ioProfileSqLock = false;
 #endif
 }
 

@@ -243,6 +243,21 @@ timestamp immediately before the SQ doorbell. The recorder also counts
 tail-lock attempts, failed atomic attempts, and held-lock observations for
 the sampled requests. The host calculates percentiles from raw samples.
 
+`--io_profile_sq_lock=true` writes `<prefix>-sq-lock.csv` for the original
+SQ publish loop. `acquired` covers SQEs whose submitter acquired the lock
+at least once. `peer_immediate` covers SQEs whose first ready-mark check
+already saw the mark cleared. `peer_polled` covers SQEs whose submitter
+entered the loop but never acquired the lock while publishing that SQE.
+`threads_with_path` counts distinct GPU threads that encountered each path
+during the run. `threads_exclusive` counts each thread once, in the order
+acquired, peer-polled, peer-immediate.
+
+The mean from marking a SQE ready to leaving the loop uses sampled SQEs.
+The mean times from lock acquisition to scan completion and to the MMIO
+write use sampled acquisitions that published at least one SQE. Empty
+scans have a separate count. The MMIO instruction time is measured on
+the GPU issuer. All counters cover main and follow-up READs.
+
 For a single-DSA comparison with the async benchmark, use the same GPU,
 SwarmIO device, 512 B reads, 256 QPs, QD 512, 128 threads per block and
 4,128,768 logical reads. Use 24,576 application threads with 168 reads

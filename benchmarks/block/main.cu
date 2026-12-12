@@ -260,6 +260,8 @@ void random_access_kernel(Controller** ctrls, page_cache_d_t* pc,  uint32_t n_bl
     }
 #ifdef BAM_IO_PROFILE
     const uint32_t queue_index = profile->controller_offsets[ctrl] + queue;
+    uint32_t thread_paths = 0;
+    auto* track_paths = profile->sq_thread_paths ? &thread_paths : nullptr;
 #endif
 
 #if defined(LATENCY_BREAKDOWN) && !defined(BAM_IO_PROFILE)
@@ -282,7 +284,8 @@ void random_access_kernel(Controller** ctrls, page_cache_d_t* pc,  uint32_t n_bl
             }
             else if (access_type == READ) {
 #ifdef BAM_IO_PROFILE
-                read_data(pc, ctrls[ctrl]->d_qps + queue, start_block, n_blocks, tid, profile, queue_index);
+                read_data(pc, ctrls[ctrl]->d_qps + queue, start_block, n_blocks, tid, profile, queue_index,
+                          track_paths);
 #elif defined(LATENCY_BREAKDOWN)
                 uint64_t idx = i * n_reqs + tid;
                 read_data(pc, (ctrls[ctrl]->d_qps)+(queue),start_block, n_blocks, tid, &d_clks[idx]);
@@ -295,6 +298,10 @@ void random_access_kernel(Controller** ctrls, page_cache_d_t* pc,  uint32_t n_bl
                 write_data(pc, (ctrls[ctrl]->d_qps)+(queue),start_block, n_blocks, tid);
             }
         }
+#ifdef BAM_IO_PROFILE
+        if (track_paths)
+            profile->sq_thread_paths[tid] = thread_paths;
+#endif
         //read_data(pc, (ctrls[ctrl]->d_qps)+(queue),start_block, n_blocks, tid);
         //read_data(pc, (ctrls[ctrl]->d_qps)+(queue),start_block, n_blocks, tid);
         //read_data(pc, (ctrls[ctrl]->d_qps)+(queue),start_block, n_blocks, tid);
@@ -463,19 +470,19 @@ int main(int argc, char** argv) {
         }
 
 #ifdef BAM_IO_PROFILE
-        if (settings.ioProfileSqBreakdown) {
+        if (settings.ioProfileSqBreakdown || settings.ioProfileSqLock) {
             for (const auto* ctrl : ctrls) {
                 if (ctrl->n_qps != settings.numQueues)
-                    throw std::runtime_error("SQ breakdown requires the requested QP count");
+                    throw std::runtime_error("SQ diagnostics require the requested QP count");
                 for (uint32_t q = 0; q < ctrl->n_qps; ++q)
                     if (ctrl->h_qps[q]->sq.qs != settings.queueDepth ||
                         ctrl->h_qps[q]->cq.qs != settings.queueDepth)
-                        throw std::runtime_error("SQ breakdown requires the requested SQ and CQ depths");
+                        throw std::runtime_error("SQ diagnostics require the requested SQ and CQ depths");
             }
         }
         BlockIoProfile profile(ctrls, settings.cudaDevice, settings.ioProfileSkip,
                                settings.ioProfileTickets, settings.ioProfileStride, settings.ioProfileMmio,
-                               settings.ioProfileSqBreakdown);
+                               settings.ioProfileSqBreakdown, settings.ioProfileSqLock ? n_submitters : 0);
 #elif defined(LATENCY_BREAKDOWN)
         uint64_t n_total_reqs = n_submitters * settings.numReqs;
         ulonglong4* clks;

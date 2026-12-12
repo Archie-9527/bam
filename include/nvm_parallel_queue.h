@@ -242,6 +242,9 @@ uint16_t sq_enqueue(nvm_queue_t* sq, nvm_cmd_t* cmd, cuda::atomic<uint64_t, cuda
     if (probe)
         probe->select_ticket(ticket, ticket_start_ns);
     const bool sampled = probe && probe->sampled;
+    const bool track_lock = probe && probe->thread_sq_paths;
+    const bool time_lock = sampled && track_lock;
+    bool acquired_lock = false;
 #endif
     /* if (lane == leader) { */
     /*     ticket = sq->in_ticket.fetch_add(active_count, cuda::std::memory_order_acquire); */
@@ -359,6 +362,7 @@ uint16_t sq_enqueue(nvm_queue_t* sq, nvm_cmd_t* cmd, cuda::atomic<uint64_t, cuda
 #ifdef BAM_IO_PROFILE
     if (probe && probe->view->sq_ready_ns)
         probe->record_sq_ready(ticket);
+    const uint64_t marked_ns = time_lock ? bam_io_timestamp() : 0;
 #endif
     sq->tail_mark[pos].val.store(LOCKED, cuda::std::memory_order_release);
     /*     while (((pos+1) & sq->qs_minus_1) == (sq->head.load(cuda::std::memory_order_acquire) & (sq->qs_minus_1))) { */
@@ -369,22 +373,32 @@ uint16_t sq_enqueue(nvm_queue_t* sq, nvm_cmd_t* cmd, cuda::atomic<uint64_t, cuda
     bool cont = true;
     ns = 8;
     cont = sq->tail_mark[pos].val.load(cuda::std::memory_order_relaxed) == LOCKED;
+#ifdef BAM_IO_PROFILE
+    const bool entered_poll = cont;
+#endif
     while(cont) {
         check_swarmio_fault(sq, spins);
         bool new_cont = sq->tail_lock.load(cuda::std::memory_order_relaxed) == LOCKED;
         if (!new_cont) {
             new_cont = sq->tail_lock.fetch_or(LOCKED, cuda::std::memory_order_acquire) == LOCKED;
 #ifdef BAM_IO_PROFILE
-            if (sampled && probe->view->sq_ready_ns) {
+            if (sampled && (probe->view->sq_ready_ns || time_lock)) {
                 ++probe->sample.sq_tail_lock_attempts;
                 probe->sample.sq_tail_lock_failures += new_cont;
             }
 #endif
             if(!new_cont) {
+#ifdef BAM_IO_PROFILE
+                acquired_lock = track_lock;
+                const uint64_t acquired_ns = time_lock ? bam_io_timestamp() : 0;
+#endif
                 uint32_t cur_tail = sq->tail.load(cuda::std::memory_order_relaxed);
 
                 uint32_t tail_move_count = move_tail(sq, cur_tail);
 #ifdef BAM_IO_PROFILE
+                const uint64_t scanned_ns = time_lock && tail_move_count ? bam_io_timestamp() : 0;
+                if (time_lock && !tail_move_count)
+                    ++probe->sample.sq_empty_locks;
                 uint64_t doorbell_ns = 0;
                 BamIoMmioTiming mmio{};
 #endif
@@ -398,7 +412,18 @@ uint16_t sq_enqueue(nvm_queue_t* sq, nvm_cmd_t* cmd, cuda::atomic<uint64_t, cuda
 //                    *(sq->db) = new_db;
 #ifdef BAM_IO_PROFILE
                     const bool in_window = probe && probe->records_publication(cur_tail, new_tail);
-                    if (in_window && probe->view->sq_mmio) {
+                    if (time_lock) {
+                        const auto issue = bam_io_timed_doorbell(sq->db, new_db);
+                        ++probe->sample.sq_productive_locks;
+                        probe->sample.sq_lock_scan_ns += scanned_ns - acquired_ns;
+                        probe->sample.sq_lock_to_db_ns += issue.before_ns - acquired_ns;
+                        probe->sample.sq_mmio_instruction_ns += issue.after_ns - issue.before_ns;
+                        if (in_window) {
+                            doorbell_ns = issue.before_ns;
+                            if (probe->view->sq_mmio)
+                                mmio = issue;
+                        }
+                    } else if (in_window && probe->view->sq_mmio) {
                         mmio = bam_io_timed_doorbell(sq->db, new_db);
                         doorbell_ns = mmio.before_ns;
                     } else {
@@ -440,6 +465,17 @@ uint16_t sq_enqueue(nvm_queue_t* sq, nvm_cmd_t* cmd, cuda::atomic<uint64_t, cuda
 
 
 
+#ifdef BAM_IO_PROFILE
+    if (track_lock) {
+        const auto path = acquired_lock ? bam_sq_lock_acquired
+                                        : (entered_poll ? bam_sq_lock_peer_polled : bam_sq_lock_peer_immediate);
+        *probe->thread_sq_paths |= path;
+        if (time_lock) {
+            probe->sample.sq_lock_path = path;
+            probe->sample.sq_mark_to_return_ns = bam_io_timestamp() - marked_ns;
+        }
+    }
+#endif
     sq->tickets[pos].val.fetch_add(1, cuda::std::memory_order_acq_rel);
     return pos;
 

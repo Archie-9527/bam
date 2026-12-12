@@ -3,6 +3,12 @@
 
 #include <cstdint>
 
+enum BamSqLockPath : uint32_t {
+    bam_sq_lock_acquired = 1u,
+    bam_sq_lock_peer_immediate = 2u,
+    bam_sq_lock_peer_polled = 4u,
+};
+
 struct BamIoSample {
     uint64_t ticket_start_ns;
     uint64_t slot_ready_ns;
@@ -17,6 +23,13 @@ struct BamIoSample {
     uint32_t cq_status;
     bool extra_read;
     bool completed;
+    uint32_t sq_lock_path;
+    uint64_t sq_mark_to_return_ns;
+    uint64_t sq_productive_locks;
+    uint64_t sq_empty_locks;
+    uint64_t sq_lock_scan_ns;
+    uint64_t sq_lock_to_db_ns;
+    uint64_t sq_mmio_instruction_ns;
 };
 
 struct BamIoMmioTiming {
@@ -43,6 +56,7 @@ struct BamIoProfileView {
     uint32_t stride;
     uint32_t samples_per_queue;
     uint64_t* sq_ready_ns;
+    uint32_t* sq_thread_paths;
 };
 
 inline __device__ uint64_t bam_io_timestamp()
@@ -84,6 +98,7 @@ struct BamIoProbe {
     BamIoSample sample{};
     uint64_t sample_index = 0;
     bool sampled = false;
+    uint32_t* thread_sq_paths = nullptr;
 
     inline __device__ void select_ticket(uint32_t ticket, uint64_t start_ns)
     {

@@ -570,7 +570,8 @@ struct page_cache_d_t {
 
 __device__ void read_data(page_cache_d_t* pc, QueuePair* qp, const uint64_t starting_lba, const uint64_t n_blocks, const unsigned long long pc_entry
 #ifdef BAM_IO_PROFILE
-                          , const BamIoProfileView* profile = nullptr, uint32_t profile_queue = 0
+                                 , const BamIoProfileView* profile = nullptr, uint32_t profile_queue = 0,
+                                 uint32_t* thread_sq_paths = nullptr
 #endif
                           );
 __device__ void write_data(page_cache_d_t* pc, QueuePair* qp, const uint64_t starting_lba, const uint64_t n_blocks, const unsigned long long pc_entry);
@@ -2053,7 +2054,8 @@ inline __device__ void access_data_async(page_cache_d_t* pc, QueuePair* qp, cons
  */
 inline __device__ void enqueue_second(page_cache_d_t* pc, QueuePair* qp, const uint64_t starting_lba, nvm_cmd_t* cmd, const uint16_t cid, const uint64_t pc_pos, const uint64_t pc_prev_head
 #ifdef BAM_IO_PROFILE
-                                      , const BamIoProfileView* profile, uint32_t profile_queue
+                                      , const BamIoProfileView* profile, uint32_t profile_queue,
+                                      uint32_t* thread_sq_paths
 #endif
                                       ) {
     nvm_cmd_rw_blks(cmd, starting_lba, 1);
@@ -2084,6 +2086,7 @@ inline __device__ void enqueue_second(page_cache_d_t* pc, QueuePair* qp, const u
 #ifdef BAM_IO_PROFILE
                 BamIoProbe extra_probe{profile, profile_queue};
                 extra_probe.sample.extra_read = true;
+                extra_probe.thread_sq_paths = thread_sq_paths;
                 BamIoProbe* probe = profile ? &extra_probe : nullptr;
                 uint16_t sq_pos = sq_enqueue(&qp->sq, cmd, pc->q_tail, &cur_pc_tail, probe);
                 uint32_t head, head_;
@@ -2128,7 +2131,7 @@ inline __device__ void enqueue_second(page_cache_d_t* pc, QueuePair* qp, const u
  */
 inline __device__ void read_data(page_cache_d_t* pc, QueuePair* qp, const uint64_t starting_lba, const uint64_t n_blocks, const unsigned long long pc_entry
 #ifdef BAM_IO_PROFILE
-                                 , const BamIoProfileView* profile, uint32_t profile_queue
+                                 , const BamIoProfileView* profile, uint32_t profile_queue, uint32_t* thread_sq_paths
 #endif
                                  ) {
     //uint64_t starting_lba = starting_byte >> qp->block_size_log;
@@ -2154,6 +2157,7 @@ inline __device__ void read_data(page_cache_d_t* pc, QueuePair* qp, const uint64
     nvm_cmd_rw_blks(&cmd, starting_lba, n_blocks);
 #ifdef BAM_IO_PROFILE
     BamIoProbe main_probe{profile, profile_queue};
+    main_probe.thread_sq_paths = thread_sq_paths;
     BamIoProbe* probe = profile ? &main_probe : nullptr;
     uint16_t sq_pos = sq_enqueue(&qp->sq, &cmd, nullptr, nullptr, probe);
 #else
@@ -2183,7 +2187,7 @@ inline __device__ void read_data(page_cache_d_t* pc, QueuePair* qp, const uint64
 
     //enqueue_second(page_cache_d_t* pc, QueuePair* qp, const uint64_t starting_lba, nvm_cmd_t* cmd, const uint16_t cid, const uint64_t pc_pos, const uint64_t pc_prev_head)
 #ifdef BAM_IO_PROFILE
-    enqueue_second(pc, qp, starting_lba, &cmd, cid, pc_pos, pc_prev_head, profile, profile_queue);
+    enqueue_second(pc, qp, starting_lba, &cmd, cid, pc_pos, pc_prev_head, profile, profile_queue, thread_sq_paths);
 #else
     enqueue_second(pc, qp, starting_lba, &cmd, cid, pc_pos, pc_prev_head);
 #endif
