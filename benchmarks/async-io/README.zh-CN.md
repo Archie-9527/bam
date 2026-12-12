@@ -219,6 +219,18 @@ sudo python3 benchmarks/async-io/run_throughput.py \
 
 主结果用逻辑 IOPS，等于应用完成的请求数除以 kernel 时长。有效带宽按主 READ 粒度换算，物理 IOPS 单独统计主 READ 与附加 READ。GPU 无法让指定线程和 SQ/CQ 服务同时驻留时，该点记录为 capacity 并排除在峰值之外。日志会保留当前 block 几何可驻留的提交线程数上限。
 
+### SQ 发布诊断
+
+用 `BAM_IO_PROFILE=OFF` 编译，在吞吐脚本上加 `--sq-publish-profile`。每轮日志和 `trials.csv` 会记录以下字段。
+
+| 字段 | 含义 |
+| --- | --- |
+| `app_sq_tail_cas_attempts`、`app_sq_tail_cas_failures` | 应用线程尝试获取 SQ tail 锁的 CAS 次数和失败次数。计数由每个应用线程本地累加。 |
+| `sq_publish_samples` | 每个 QP 每 64 个 SQ ticket 采 1 个，包含主 READ 和附加 READ。 |
+| `sq_ready_to_db_p50_ns`、`sq_ready_to_db_p99_ns` | 从写入就绪标记前到发布侧 MMIO 写之前的 GPU 时间差分位数，按直方图区间上界报告。样本数为零时两个字段都是 0。 |
+
+保持应用线程数、在途窗口和 block 大小相同，对照 `direct` 与 `dedicated --sq-batch 1`。`dedicated` 的应用线程 CAS 计数为零。延迟测量针对 GPU 发布侧，控制器收到门铃的时刻另需设备侧采样。吞吐基线用关闭采样的结果。
+
 ### 4096 次故障轮询与附加 READ 合批对照
 
 先用 `d9d0486` 构建二进制并运行第一轮。这个提交只改了 CQ lane 读取控制器故障状态的间隔，每 4096 次循环读取一次。第二轮切到包含合批实现的提交，重新构建后运行同一条命令，追加 `--extra-batch 8 --extra-wait-us 4`，并为 `--out` 指定新的目录。保持同一 SwarmIO 实例、GPU、LBA、线程数和 SQ 配置。

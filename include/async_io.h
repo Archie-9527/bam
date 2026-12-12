@@ -21,6 +21,7 @@ struct ReaderOptions {
     uint64_t sq_wait_ns = 4000;
     uint32_t extra_batch = 1;
     uint64_t extra_wait_ns = 4000;
+    bool sq_publish_profile = false;
 };
 
 struct ReaderAudit {
@@ -30,6 +31,7 @@ struct ReaderAudit {
     uint64_t held_cids = 0;
     bool protocol_error = false;
     bool device_drained = false;
+    detail::SqPublishHistogram sq_publish_histogram{};
 };
 
 // Owns a read-only cache and the async software state. The controller and its
@@ -48,6 +50,7 @@ public:
 private:
     DmaPtr data_, lists_;
     BufferPtr prps_, ranges_, slots_, sets_, requests_, control_, queues_, commands_, ready_times_;
+    BufferPtr sq_publish_histograms_;
     DeviceReader view_;
     size_t command_count_ = 0;
 };
@@ -160,14 +163,17 @@ inline PageReader::PageReader(const Controller& controller, const std::vector<Ra
     }
 
     commands_ = createBuffer(command_count_ * sizeof(Command), gpu);
-    bool timestamp_sq = options.sq_mode == SqMode::dedicated;
+    bool timestamp_sq = options.sq_mode == SqMode::dedicated || options.sq_publish_profile;
 #ifdef BAM_IO_PROFILE
     timestamp_sq = true;
 #endif
     if (timestamp_sq)
         ready_times_ = createBuffer(timestamp_count * sizeof(uint64_t), gpu);
+    if (options.sq_publish_profile)
+        sq_publish_histograms_ = upload(std::vector<SqPublishHistogram>(controller.n_qps), gpu);
     auto* cmd = static_cast<Command*>(commands_.get());
     auto* stamp = static_cast<uint64_t*>(ready_times_.get());
+    auto* histograms = static_cast<SqPublishHistogram*>(sq_publish_histograms_.get());
     for (uint32_t q = 0; q < controller.n_qps; ++q) {
         queue_views[q].commands = cmd;
         cmd += queue_views[q].cid_count;
@@ -175,6 +181,8 @@ inline PageReader::PageReader(const Controller& controller, const std::vector<Ra
             queue_views[q].ready_times = stamp;
             stamp += controller.h_qps[q]->sq.qs;
         }
+        if (histograms)
+            queue_views[q].sq_publish_histogram = &histograms[q];
     }
 
     prps_ = upload(prps, gpu);
@@ -228,6 +236,15 @@ inline ReaderAudit PageReader::audit() const
                "Read async controller state");
     for (const auto& queue : queues)
         result.queues.push_back(queue.stats);
+    if (sq_publish_histograms_) {
+        std::vector<SqPublishHistogram> histograms(queues.size());
+        check_cuda(cudaMemcpy(histograms.data(), sq_publish_histograms_.get(),
+                              histograms.size() * sizeof(SqPublishHistogram), cudaMemcpyDeviceToHost),
+                   "Read SQ publish delay histograms");
+        for (const auto& histogram : histograms)
+            for (unsigned i = 0; i < sq_publish_delay_buckets; ++i)
+                result.sq_publish_histogram.counts[i] += histogram.counts[i];
+    }
     for (const auto& slot : slots)
         result.slot_references += slot.refs;
     for (const auto& request : requests)

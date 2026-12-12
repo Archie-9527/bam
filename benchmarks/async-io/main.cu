@@ -351,6 +351,7 @@ void usage()
               << "  --cq-blocks 1|2 --lba N --pages N --timeout-seconds N\n"
               << "  --reference FILE                required in verify and page-verify modes\n"
               << "  --sq-mode direct|dedicated --sq-batch N --sq-wait-us N  (page modes)\n"
+              << "  --sq-publish-profile          sample SQ publish delay and count app tail-lock CAS\n"
               << "  --extra-batch N --extra-wait-us N   follow-up READ limits per QP (page modes, defaults: 1 and 4)\n"
               << "  --cache-slots N --cache-ways N --request-slots N        (page modes)\n"
               << "  --inject-error                  queue mode only\n"
@@ -378,6 +379,10 @@ Options parse(int argc, char** argv)
     Options opts;
     for (int i = 1; i < argc; ++i) {
         const std::string option = argv[i];
+        if (option == "--sq-publish-profile") {
+            opts.reader.sq_publish_profile = true;
+            continue;
+        }
         if (option == "--inject-error") {
             opts.inject_error = true;
             continue;
@@ -465,6 +470,8 @@ Options parse(int argc, char** argv)
         throw std::runtime_error("--reference is required and only accepted in verify and page-verify modes");
     if (opts.inject_error && opts.mode != Mode::queue)
         throw std::runtime_error("--inject-error is available only in queue mode");
+    if (opts.reader.sq_publish_profile && !page_mode(opts.mode))
+        throw std::runtime_error("--sq-publish-profile is available only in page modes");
     if (!page_mode(opts.mode) && (opts.reader.extra_batch != 1 || opts.reader.extra_wait_ns != 4000))
         throw std::runtime_error("Follow-up READ batching is available only in page modes");
     if (opts.mode == Mode::throughput) {
@@ -677,6 +684,21 @@ PageLaunch page_launch(const cudaDeviceProp& props, const Options& opts, uint32_
     return {threads, blocks, app, service + app, workers, dedicated};
 }
 
+uint64_t sq_delay_percentile(const bam_async::detail::SqPublishHistogram& histogram,
+                             uint64_t samples, unsigned percentile)
+{
+    if (!samples)
+        return 0;
+    uint64_t remaining = (samples * percentile + 99) / 100;
+    unsigned bucket = 0;
+    while (remaining > histogram.counts[bucket])
+        remaining -= histogram.counts[bucket++];
+    if (bucket < 8)
+        return (bucket + 1) * 16 - 1;
+    const uint64_t width = uint64_t(1) << (bucket / 8 + 3);
+    return ((8 + bucket % 8) * width) | (width - 1);
+}
+
 bool run_page_benchmark(Controller& ctrl, const cudaDeviceProp& props, const Options& opts,
                         const std::vector<uint32_t>& reference)
 {
@@ -717,7 +739,7 @@ bool run_page_benchmark(Controller& ctrl, const cudaDeviceProp& props, const Opt
                   static_cast<uint8_t*>(destinations.get()), static_cast<const uint8_t*>(gold.get()),
                   static_cast<WorkerStats*>(stats.get()), static_cast<uint64_t*>(latency.get()),
                   static_cast<uint32_t*>(remaining.get()), opts.requests, opts.pages, window, samples_per_worker,
-                  workers};
+                  workers, opts.reader.sq_publish_profile};
     char gpu_pci[32]{};
     check_cuda(cudaDeviceGetPCIBusId(gpu_pci, sizeof(gpu_pci), opts.gpu), "Query benchmark GPU BDF");
     std::cout << "mode=" << (throughput ? "throughput" : reference.empty() ? "page" : "page-verify")
@@ -761,6 +783,8 @@ bool run_page_benchmark(Controller& ctrl, const cudaDeviceProp& props, const Opt
         total.queries += worker.queries;
         total.failures += worker.failures;
         total.mismatches += worker.mismatches;
+        total.sq_lock.attempts += worker.sq_lock.attempts;
+        total.sq_lock.failures += worker.sq_lock.failures;
     }
     uint64_t main = 0, extra = 0, published = 0, reclaimed = 0, sq_db = 0, cq_db = 0;
     uint64_t extra_covered = 0;
@@ -814,6 +838,17 @@ bool run_page_benchmark(Controller& ctrl, const cudaDeviceProp& props, const Opt
     if (elapsed > 0) {
         std::cout << "kernel_us=" << elapsed << " logical_iops=" << total.completed * 1e6 / elapsed
                   << " physical_iops=" << published * 1e6 / elapsed << '\n';
+    }
+    if (opts.reader.sq_publish_profile) {
+        const auto& histogram = audit.sq_publish_histogram;
+        uint64_t samples = 0;
+        for (uint64_t count : histogram.counts)
+            samples += count;
+        std::cout << "app_sq_tail_cas_attempts=" << total.sq_lock.attempts
+                  << " app_sq_tail_cas_failures=" << total.sq_lock.failures
+                  << " sq_publish_samples=" << samples
+                  << " sq_ready_to_db_p50_ns=" << sq_delay_percentile(histogram, samples, 50)
+                  << " sq_ready_to_db_p99_ns=" << sq_delay_percentile(histogram, samples, 99) << '\n';
     }
 #ifdef BAM_IO_PROFILE
     std::cout << "phase_checks=" << cq_checks << " phase_misses=" << cq_misses

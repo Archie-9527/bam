@@ -68,6 +68,8 @@ def parse_args(argv=None):
     parser.add_argument("--sq-mode", choices=("direct", "dedicated"), default="dedicated")
     parser.add_argument("--sq-batch", type=positive, default=32)
     parser.add_argument("--sq-wait-us", type=positive, default=4)
+    parser.add_argument("--sq-publish-profile", action="store_true",
+                        help="sample SQ publish latency and count application tail-lock CAS")
     parser.add_argument("--extra-batch", type=positive, default=1, help="max main READs per follow-up on each QP")
     parser.add_argument("--extra-wait-us", type=positive, default=4, help="wait limit for a partial follow-up batch")
     parser.add_argument("--timeout-seconds", type=positive, default=600)
@@ -136,11 +138,14 @@ def command(args, size, qps, qd, threads):
     cmd = [str(args.binary.resolve())]
     for key, value in options.items():
         cmd.extend(("--" + key, str(value)))
+    if args.sq_publish_profile:
+        cmd.append("--sq-publish-profile")
     return cmd
 
 
-def rows_from_log(text, size, qps, qd, threads, ops, pages, extra_batch, extra_wait_us):
-    keys = ("mode=", "completed=", "main=", "held_cids=", "kernel_us=")
+def rows_from_log(text, size, qps, qd, threads, ops, pages, extra_batch, extra_wait_us,
+                  sq_publish_profile=False):
+    keys = ("mode=", "completed=", "main=", "held_cids=", "kernel_us=", "app_sq_tail_cas_attempts=")
     values = dict(token.split("=", 1) for line in text.splitlines() if line.startswith(keys)
                   for token in line.split() if "=" in token)
     if "PASS" not in text.splitlines() or values.get("mode") != "throughput":
@@ -174,11 +179,21 @@ def rows_from_log(text, size, qps, qd, threads, ops, pages, extra_batch, extra_w
     if not (math.isclose(logical, 1e6 * ops / elapsed, rel_tol=1e-4)
             and math.isclose(physical, 1e6 * physical_ops / elapsed, rel_tol=1e-4)):
         raise ValueError("inconsistent logical and physical IOPS")
-    return dict(logical_iops=logical, physical_iops=physical, kernel_us=elapsed, lba_bytes=lba_bytes,
-                busy=int(values["busy"]), active_qps=int(values["active_qps"]),
-                max_cids_per_qp=int(values["max_cids_per_qp"]),
-                sq_doorbells=int(values["sq_doorbells"]), gpu_pci=values["gpu_pci"],
-                extra_reads=extra, mean_main_reads_per_extra=ops / extra, max_extra_covered=max_covered)
+    row = dict(logical_iops=logical, physical_iops=physical, kernel_us=elapsed, lba_bytes=lba_bytes,
+               busy=int(values["busy"]), active_qps=int(values["active_qps"]),
+               max_cids_per_qp=int(values["max_cids_per_qp"]),
+               sq_doorbells=int(values["sq_doorbells"]), gpu_pci=values["gpu_pci"],
+               extra_reads=extra, mean_main_reads_per_extra=ops / extra, max_extra_covered=max_covered)
+    if sq_publish_profile:
+        fields = ("app_sq_tail_cas_attempts", "app_sq_tail_cas_failures", "sq_publish_samples",
+                  "sq_ready_to_db_p50_ns", "sq_ready_to_db_p99_ns")
+        row.update({key: int(values[key]) for key in fields})
+        attempts, failures, samples, p50, p99 = (row[key] for key in fields)
+        if (attempts != (ops if values["sq_mode"] == "direct" else 0)
+                or not 0 <= failures <= attempts or not 0 <= samples <= physical_ops
+                or not 0 <= p50 <= p99 or bool(samples) != bool(p50)):
+            raise ValueError("invalid SQ publish profile")
+    return row
 
 
 def launch(cmd, logfile):
@@ -314,7 +329,7 @@ def run(args):
                     raise RuntimeError(f"Benchmark exited with {rc}; see {log}")
                 try:
                     trial.update(rows_from_log(contents, size, qps, qd, threads, ops, pages,
-                                               args.extra_batch, args.extra_wait_us))
+                                               args.extra_batch, args.extra_wait_us, args.sq_publish_profile))
                 except (KeyError, ValueError) as error:
                     raise RuntimeError(f"Invalid result in {log}: {error}") from error
                 trial["status"] = "ok"

@@ -17,6 +17,7 @@ struct WorkerStats {
     uint64_t queries;
     uint64_t failures;
     uint64_t mismatches;
+    bam_async::SqLockStats sq_lock;
 };
 
 struct Pending {
@@ -38,6 +39,7 @@ struct Workload {
     uint32_t window;
     uint32_t samples_per_worker;
     uint32_t workers;
+    bool sq_publish_profile;
 };
 
 template <bool throughput>
@@ -61,7 +63,8 @@ __device__ inline void run_worker(const Workload& work, uint32_t worker)
             const uint32_t page = throughput ? throughput_page(issued * work.workers + worker, work.pages)
                                              : (worker % qps + issued) % work.pages;
             const uint64_t start = work.latency && issued % sample_stride == 0 ? bam_io_timestamp() : 0;
-            const auto result = work.reader.async_read_page(0, page, dst, bytes);
+            const auto result = work.reader.async_read_page(0, page, dst, bytes,
+                work.sq_publish_profile ? &stats.sq_lock : nullptr);
             if (result.status == ReadStatus::Busy) {
                 ++stats.busy;
             } else if (result.status == ReadStatus::Failed) {

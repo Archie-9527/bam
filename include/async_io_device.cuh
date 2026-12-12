@@ -33,6 +33,11 @@ struct ReadResult {
     ReadHandle handle{};
 };
 
+struct SqLockStats {
+    uint64_t attempts;
+    uint64_t failures;
+};
+
 struct QueueStats {
     uint64_t main_cqes;
     uint64_t extra_cqes;
@@ -66,6 +71,21 @@ constexpr uint32_t none = UINT32_MAX;
 constexpr uint32_t admission_closed = 1u << 31;
 constexpr unsigned reserve_attempts = 8;
 constexpr unsigned cq_budget = 16;
+constexpr uint32_t sq_publish_sample_stride = 64;
+constexpr unsigned sq_publish_delay_buckets = 8 * (64 - 6);
+
+struct SqPublishHistogram {
+    uint64_t counts[sq_publish_delay_buckets];
+};
+
+// 16 ns buckets below 128 ns, then eight buckets per power of two.
+__device__ inline unsigned sq_publish_delay_bucket(uint64_t ns)
+{
+    if (ns < 128)
+        return unsigned(ns >> 4);
+    const unsigned exponent = 63 - __clzll(ns);
+    return 8 * (exponent - 6) + unsigned((ns >> (exponent - 3)) & 7u);
+}
 
 enum SlotState : uint32_t { slot_empty, slot_loading, slot_readable, slot_failed };
 enum CommandState : uint32_t { command_free, command_reserved, command_main, command_deferred, command_extra };
@@ -107,6 +127,7 @@ struct Prp {
 struct Queue {
     Command* commands;
     uint64_t* ready_times;
+    SqPublishHistogram* sq_publish_histogram;
     uint64_t extra_since_ns;
     uint32_t cid_count;
     uint32_t cid_cursor;
@@ -180,7 +201,7 @@ class PageReader;
 class DeviceReader {
 public:
     __device__ ReadResult async_read_page(RangeId range, PageNo page, void* dst,
-                                          size_t dst_capacity) const;
+                                          size_t dst_capacity, SqLockStats* sq_lock_stats = nullptr) const;
     __device__ ReadStatus check_and_load_page(ReadHandle handle,
                                             uint16_t* nvme_status = nullptr) const;
 
@@ -217,14 +238,14 @@ private:
     uint32_t extra_batch_ = 1;
     uint64_t extra_wait_ns_{};
 
-    __device__ ReadResult submit(RangeId range, PageNo page, void* dst) const;
+    __device__ ReadResult submit(RangeId range, PageNo page, void* dst, SqLockStats* sq_lock_stats) const;
     __device__ ReadHandle reserve_request() const;
     __device__ void release_request(ReadHandle handle) const;
     __device__ void activate_request(ReadHandle handle, uint32_t slot, void* dst) const;
     __device__ void copy_page(uint32_t slot, void* dst) const;
     __device__ uint32_t reserve_cid(detail::Queue& queue) const;
     __device__ void write_sqe(uint32_t q, uint32_t ticket, uint32_t cid, bool extra) const;
-    __device__ bool publish(uint32_t q) const;
+    __device__ bool publish(uint32_t q, SqLockStats* sq_lock_stats = nullptr) const;
     __device__ bool consume_cq(uint32_t q) const;
     __device__ bool submit_extra(uint32_t q) const;
     __device__ void finish(detail::Queue& queue, uint32_t cid, bool success, uint16_t status) const;
@@ -307,7 +328,7 @@ __device__ inline void DeviceReader::copy_page(uint32_t slot, void* dst) const
 }
 
 __device__ inline ReadResult DeviceReader::async_read_page(RangeId range, PageNo page, void* dst,
-                                                         size_t dst_capacity) const
+                                                         size_t dst_capacity, SqLockStats* sq_lock_stats) const
 {
     using namespace detail;
     if (!dst || dst_capacity < page_bytes_ || range >= range_count_ || page >= ranges_[range].page_count)
@@ -315,12 +336,14 @@ __device__ inline ReadResult DeviceReader::async_read_page(RangeId range, PageNo
 
     Atomic<uint32_t> admission(control_->admission);
     const uint32_t active = admission.fetch_add(1, memory_order_acquire);
-    const auto result = (active & admission_closed) ? ReadResult{ReadStatus::Failed} : submit(range, page, dst);
+    const auto result = (active & admission_closed) ? ReadResult{ReadStatus::Failed}
+                                                   : submit(range, page, dst, sq_lock_stats);
     admission.fetch_sub(1, memory_order_release);
     return result;
 }
 
-__device__ inline ReadResult DeviceReader::submit(RangeId range, PageNo page, void* dst) const
+__device__ inline ReadResult DeviceReader::submit(RangeId range, PageNo page, void* dst,
+                                                SqLockStats* sq_lock_stats) const
 {
     using namespace detail;
     const uint32_t hash = page_hash(range, page);
@@ -413,7 +436,7 @@ __device__ inline ReadResult DeviceReader::submit(RangeId range, PageNo page, vo
     }
     write_sqe(q, ticket, cid, false);
     if (sq_mode_ == SqMode::direct)
-        publish(q);
+        publish(q, sq_lock_stats);
     return {ReadStatus::Pending, handle};
 }
 
@@ -468,12 +491,17 @@ __device__ inline void DeviceReader::write_sqe(uint32_t q, uint32_t ticket, uint
 
     // A different lane may ring the doorbell. Publish DMA bytes before the ready mark.
     __threadfence_system();
-    if (queue.ready_times)
+    bool timestamp = sq_mode_ == SqMode::dedicated ||
+                     (queue.sq_publish_histogram && ((ticket ^ q) & (sq_publish_sample_stride - 1)) == 0);
+#ifdef BAM_IO_PROFILE
+    timestamp = true;
+#endif
+    if (timestamp)
         queue.ready_times[pos] = bam_io_timestamp();
     qp.sq.tail_mark[pos].val.store(1, memory_order_release);
 }
 
-__device__ inline bool DeviceReader::publish(uint32_t q) const
+__device__ inline bool DeviceReader::publish(uint32_t q, SqLockStats* sq_lock_stats) const
 {
     using namespace detail;
     auto& sq = qps_[q].sq;
@@ -483,7 +511,13 @@ __device__ inline bool DeviceReader::publish(uint32_t q) const
         return false;
 
     uint32_t unlocked = 0;
-    if (!sq.tail_lock.compare_exchange_strong(unlocked, 1, memory_order_acquire, memory_order_relaxed))
+    const bool acquired = sq.tail_lock.compare_exchange_strong(unlocked, 1, memory_order_acquire,
+                                                               memory_order_relaxed);
+    if (sq_lock_stats) {
+        ++sq_lock_stats->attempts;
+        sq_lock_stats->failures += !acquired;
+    }
+    if (!acquired)
         return false;
     const uint32_t tail = sq.tail.load(memory_order_relaxed);
     uint32_t count = 0;
@@ -514,6 +548,15 @@ __device__ inline bool DeviceReader::publish(uint32_t q) const
         // CQ may see the completion as soon as the MMIO write reaches the controller.
         sq.tail.store(tail + count, memory_order_release);
         __threadfence_system();
+        // Read sampled timestamps before the doorbell lets the device reclaim these slots.
+        const uint32_t first_sample = (q - tail) & (sq_publish_sample_stride - 1);
+        if (queue.sq_publish_histogram && first_sample < count) {
+            const uint64_t stamp = bam_io_timestamp();
+            for (uint32_t i = first_sample; i < count; i += sq_publish_sample_stride) {
+                const uint32_t pos = (tail + i) & sq.qs_minus_1;
+                ++queue.sq_publish_histogram->counts[sq_publish_delay_bucket(stamp - queue.ready_times[pos])];
+            }
+        }
         ring(sq.db, (tail + count) & sq.qs_minus_1);
         queue.stats.sq_published += count;
         ++queue.stats.sq_doorbells;
