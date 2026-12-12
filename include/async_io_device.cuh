@@ -143,8 +143,22 @@ struct Prp {
     uint64_t second;
 };
 
+struct FollowUpEntry {
+    uint64_t sequence;
+    uint64_t ready_ns;
+};
+
+struct ControllerFollowUp {
+    uint64_t observed;
+    uint64_t covered;
+    uint64_t cutoff;
+    uint32_t in_flight;
+    uint32_t failed_status;
+};
+
 struct Queue {
     Command* commands;
+    FollowUpEntry* follow_up_entries;
     uint64_t* ready_times;
     SqPublishHistogram* sq_publish_histogram;
     SqPublishBreakdown* sq_publish_breakdown;
@@ -245,6 +259,7 @@ private:
     const Range* ranges_{};
     const uint8_t* data_{};
     detail::Control* control_{};
+    detail::ControllerFollowUp* controller_follow_up_{};
     uint32_t queue_count_{};
     uint32_t range_count_{};
     uint32_t set_count_{};
@@ -257,6 +272,7 @@ private:
     uint64_t sq_wait_ns_{};
     uint32_t extra_batch_ = 1;
     uint64_t extra_wait_ns_{};
+    uint32_t controller_extra_threshold_{};
     uint32_t stage_stride_{};
 
     __device__ ReadResult submit(RangeId range, PageNo page, void* dst, SqLockStats* sq_lock_stats) const;
@@ -270,6 +286,9 @@ private:
     __device__ void record_sq_publish(uint32_t q, uint32_t tail, uint32_t count) const;
     __device__ bool consume_cq(uint32_t q, bool time) const;
     __device__ bool submit_extra(uint32_t q) const;
+    __device__ bool submit_controller_extra(uint32_t q) const;
+    __device__ bool retire_controller_extra(detail::Queue& queue) const;
+    __device__ void complete_controller_extra(detail::Queue& queue, uint16_t status) const;
     __device__ void finish(detail::Queue& queue, uint32_t cid, bool success, uint16_t status) const;
     __device__ void finish_extra(detail::Queue& queue, uint32_t cid, uint16_t status) const;
     __device__ bool admission_drained() const;
@@ -682,6 +701,8 @@ __device__ inline bool DeviceReader::consume_cq(uint32_t q, bool time) const
     const auto* entries = static_cast<const volatile nvm_cpl_t*>(cq.vaddr);
     const uint32_t start = cq.head.load(memory_order_relaxed);
     uint32_t head = start;
+    uint32_t first_observed = none;
+    uint32_t observed_count = 0;
     const uint64_t began = time ? bam_io_timestamp() : 0;
     for (uint32_t i = 0; i < cq_budget && i < cq.qs_minus_1; ++i) {
         const auto& entry = entries[head & cq.qs_minus_1];
@@ -722,7 +743,10 @@ __device__ inline bool DeviceReader::consume_cq(uint32_t q, bool time) const
 
         if (state == command_extra) {
             ++queue.stats.extra_cqes;
-            finish_extra(queue, cqe.cid, cqe.status);
+            if (controller_follow_up_)
+                complete_controller_extra(queue, cqe.status);
+            else
+                finish_extra(queue, cqe.cid, cqe.status);
             continue;
         }
         ++queue.stats.main_cqes;
@@ -731,11 +755,11 @@ __device__ inline bool DeviceReader::consume_cq(uint32_t q, bool time) const
             continue;
         }
 
-        // Retain the CID and DMA target until this QP's CQ lane completes the batch.
+        // Keep the CID and DMA target until a follow-up covers this main READ.
         command.next = none;
         if (queue.extra_pending == 0) {
             queue.extra_head = cqe.cid;
-            if (extra_batch_ > 1)
+            if (!controller_follow_up_ && extra_batch_ > 1)
                 queue.extra_since_ns = bam_io_timestamp();
         } else {
             queue.commands[queue.extra_tail].next = cqe.cid;
@@ -743,6 +767,21 @@ __device__ inline bool DeviceReader::consume_cq(uint32_t q, bool time) const
         queue.extra_tail = cqe.cid;
         ++queue.extra_pending;
         Atomic<uint32_t>(command.state).store(command_deferred, memory_order_relaxed);
+        if (controller_follow_up_) {
+            if (!observed_count)
+                first_observed = cqe.cid;
+            ++observed_count;
+        }
+    }
+    if (observed_count) {
+        const uint64_t ready_ns = bam_io_timestamp();
+        // Assign one contiguous sequence range per CQ poll. Only this CQ lane
+        // reads the entries, so it can write their sequences after announcing
+        // that it has observed all the main CQEs in this poll.
+        uint64_t sequence = Atomic<uint64_t>(controller_follow_up_->observed)
+                                .fetch_add(observed_count, memory_order_acq_rel);
+        for (uint32_t cid = first_observed; cid != none; cid = queue.commands[cid].next)
+            queue.follow_up_entries[cid] = {++sequence, ready_ns};
     }
     if (head == start) {
         if (time)
@@ -796,6 +835,91 @@ __device__ inline bool DeviceReader::submit_extra(uint32_t q) const
     return progress;
 }
 
+__device__ inline bool DeviceReader::submit_controller_extra(uint32_t q) const
+{
+    using namespace detail;
+    auto& queue = queues_[q];
+    auto& follow_up = *controller_follow_up_;
+    Atomic<uint32_t> in_flight(follow_up.in_flight);
+    if (!queue.extra_pending || in_flight.load(memory_order_relaxed) ||
+        Atomic<uint32_t>(follow_up.failed_status).load(memory_order_acquire))
+        return false;
+
+    const uint32_t cid = queue.extra_head;
+    const auto entry = queue.follow_up_entries[cid];
+    Atomic<uint64_t> covered(follow_up.covered);
+    Atomic<uint64_t> observed(follow_up.observed);
+    const uint64_t covered_now = covered.load(memory_order_acquire);
+    if (entry.sequence <= covered_now ||
+        (observed.load(memory_order_relaxed) - covered_now < controller_extra_threshold_ &&
+         accepting() && bam_io_timestamp() - entry.ready_ns < extra_wait_ns_))
+        return false;
+
+    uint32_t idle = 0;
+    if (!in_flight.compare_exchange_strong(idle, 1, memory_order_acquire, memory_order_relaxed))
+        return false;
+
+    const uint64_t current = covered.load(memory_order_relaxed);
+    const uint64_t cutoff = observed.load(memory_order_acquire);
+    uint32_t ticket;
+    if (entry.sequence <= current ||
+        Atomic<uint32_t>(follow_up.failed_status).load(memory_order_relaxed) ||
+        (current != covered_now && cutoff - current < controller_extra_threshold_ &&
+         accepting() && bam_io_timestamp() - entry.ready_ns < extra_wait_ns_) ||
+        !reserve_sq(qps_[q].sq, true, ticket)) {
+        unlock(follow_up.in_flight);
+        return false;
+    }
+    // The representative remains at this queue's head. Later observations
+    // belong to another batch, even if the SQ lane has yet to ring the doorbell.
+    follow_up.cutoff = cutoff;
+    write_sqe(q, ticket, cid, true);
+    return true;
+}
+
+__device__ inline void DeviceReader::complete_controller_extra(detail::Queue& queue, uint16_t status) const
+{
+    using namespace detail;
+    auto& follow_up = *controller_follow_up_;
+    if (status) {
+        // Keep the last successful watermark. Fail reads beyond it once their
+        // main CQEs arrive and close admission so their slots cannot be reused.
+        stop_accepting();
+        Atomic<uint32_t>(follow_up.failed_status).store(status, memory_order_release);
+    } else {
+        Atomic<uint64_t> covered(follow_up.covered);
+        const uint32_t count = uint32_t(follow_up.cutoff - covered.load(memory_order_relaxed));
+        if (count > queue.stats.max_extra_covered)
+            queue.stats.max_extra_covered = count;
+        covered.store(follow_up.cutoff, memory_order_release);
+    }
+    unlock(follow_up.in_flight);
+}
+
+__device__ inline bool DeviceReader::retire_controller_extra(detail::Queue& queue) const
+{
+    using namespace detail;
+    if (!queue.extra_pending)
+        return false;
+    auto& follow_up = *controller_follow_up_;
+    const uint16_t fail = uint16_t(Atomic<uint32_t>(follow_up.failed_status).load(memory_order_acquire));
+    const uint64_t covered = Atomic<uint64_t>(follow_up.covered).load(memory_order_acquire);
+    bool progress = false;
+    for (unsigned i = 0; i < cq_budget && queue.extra_pending; ++i) {
+        const uint32_t cid = queue.extra_head;
+        const bool success = queue.follow_up_entries[cid].sequence <= covered;
+        if (!success && !fail)
+            break;
+        queue.extra_head = queue.commands[cid].next;
+        if (!--queue.extra_pending)
+            queue.extra_tail = none;
+        finish(queue, cid, success, success ? 0 : fail);
+        queue.stats.extra_covered += success;
+        progress = true;
+    }
+    return progress;
+}
+
 __device__ inline void DeviceReader::cancel_drained_queue(uint32_t q) const
 {
     using namespace detail;
@@ -830,7 +954,12 @@ __device__ inline void DeviceReader::run_cq(uint32_t q) const
         } else if (!Atomic<uint32_t>(control_->protocol_error).load(memory_order_acquire)) {
             bool progress = consume_cq(q, stage_stride_ && polls % stage_stride_ == q % stage_stride_);
             if (!Atomic<uint32_t>(control_->protocol_error).load(memory_order_acquire)) {
-                progress |= submit_extra(q);
+                if (controller_follow_up_) {
+                    progress |= retire_controller_extra(queue);
+                    progress |= submit_controller_extra(q);
+                } else {
+                    progress |= submit_extra(q);
+                }
                 // In direct mode a producer can lose the doorbell lock just as
                 // the publisher reaches a hole. The CQ lane closes that race.
                 if (sq_mode_ == SqMode::direct)

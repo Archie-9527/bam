@@ -137,6 +137,10 @@ auto device_reader = reader.device_view();
 
 普通提交预留一个 SQ 位置给附加 READ。主 READ 成功后，CQ lane 把加载放入该 QP 的待处理队列。默认每个实际缺页发一条附加 READ。设置 `--extra-batch` 后，同一个 QP 中已收到成功 CQE 的多个主 READ 可以共用一条附加 READ。它复用批首的 CID 和 DMA 目标，完成后才发布整批页的状态。附加 READ 失败时，整批都收到该 NVMe 错误。未凑满的批次在 `--extra-wait-us` 到期或停止接收请求后可以提交，实际门铃还受 SQ 发布时机约束。合并到同页的应用请求共用该次加载。持有待消费句柄时，缓存页保持固定。
 
+设置 `--controller-extra-threshold N` 或 `ReaderOptions::controller_extra_threshold` 可以在一个控制器的多个 QP 间共享附加 READ。每个 CQ lane 按轮询批次发布已观察到的主 CQE。任意有待处理请求的 CQ lane 可以发起附加 READ，发起前截取控制器完成序号。全控制器最多有一条附加 READ 在途，各 CQ lane 在它成功后释放自己队列中已覆盖的请求。`N` 是跨 QP 的触发阈值，实际覆盖数以命令发布前截取的序号为准。否则由 `--extra-wait-us` 或停止接收请求触发，逐 QP 的 `--extra-batch` 仅控制原有策略。跨 QP 附加 READ 失败时，reader 停止接收新请求。上次成功覆盖的加载仍可读，其余加载在各自主 READ 收尾后返回失败。
+
+跨 QP 模式沿用 BaM 同控制器附加 READ 的 DMA 可见性机制。先在目标平台用 `page-verify` 和独立准备的参考数据校验负载，再用 `throughput` 比较 `median_logical_iops`、`median_physical_iops` 和 `median_main_reads_per_extra`。对照组沿用逐 QP 策略，在实验组命令中增加 `--controller-extra-threshold 1024` 即可保持其他参数一致。
+
 direct 模式由提交者尝试发布已连续就绪的 SQE，CQ lane 会补发遗留的连续区间。dedicated 模式由专用 SQ lane 在凑够 --sq-batch、等待达到 --sq-wait-us 或停止接收时写 doorbell。尚未就绪的 ticket 保留在发布边界之后。
 
 应用收尾时调用 stop_accepting()，继续查询并消费所有已经接收的句柄。服务 lane 排空后退出。同步 kernel 结束后可调用 reader.audit() 检查未归还 CID、请求记录和缓存引用，然后释放 reader 与 Controller。与 SwarmIO 联调时让 Controller 启用故障状态映射，host watchdog 申请排空后，CQ 服务在确认 CSTS.RDY 清零时完成尚未结束的失败请求。一个 reader 独占其 QP 和 DMA 槽，旧同步接口应使用独立的队列和缓存。

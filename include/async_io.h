@@ -24,6 +24,7 @@ struct ReaderOptions {
     bool sq_publish_profile = false;
     bool sq_publish_breakdown = false;
     uint32_t stage_stride = 0;
+    uint32_t controller_extra_threshold = 0;
 };
 
 struct ReaderAudit {
@@ -55,6 +56,7 @@ private:
     BufferPtr prps_, ranges_, slots_, sets_, requests_, control_, queues_, commands_, ready_times_;
     BufferPtr sq_publish_histograms_;
     BufferPtr sq_publish_breakdowns_;
+    BufferPtr follow_up_entries_, controller_follow_up_;
     DeviceReader view_;
     size_t command_count_ = 0;
 };
@@ -113,7 +115,7 @@ inline PageReader::PageReader(const Controller& controller, const std::vector<Ra
         (options.sq_mode == SqMode::dedicated && (!options.sq_batch || !options.sq_wait_ns)))
         throw std::invalid_argument("Invalid async I/O cache or service configuration");
     if (!options.extra_batch || options.extra_batch > max_extra_batch ||
-        (options.extra_batch > 1 && !options.extra_wait_ns))
+        ((options.extra_batch > 1 || options.controller_extra_threshold) && !options.extra_wait_ns))
         throw std::invalid_argument("Invalid async I/O follow-up READ batch configuration");
     const size_t blocks_per_page = bytes / block_bytes;
     for (const auto& range : ranges) {
@@ -167,6 +169,10 @@ inline PageReader::PageReader(const Controller& controller, const std::vector<Ra
     }
 
     commands_ = createBuffer(command_count_ * sizeof(Command), gpu);
+    if (options.controller_extra_threshold) {
+        follow_up_entries_ = createBuffer(command_count_ * sizeof(FollowUpEntry), gpu);
+        controller_follow_up_ = createBuffer(sizeof(ControllerFollowUp), gpu);
+    }
     const bool profile_sq = options.sq_publish_profile || options.sq_publish_breakdown;
     bool timestamp_sq = options.sq_mode == SqMode::dedicated || profile_sq;
 #ifdef BAM_IO_PROFILE
@@ -179,12 +185,17 @@ inline PageReader::PageReader(const Controller& controller, const std::vector<Ra
     if (options.sq_publish_breakdown)
         sq_publish_breakdowns_ = upload(std::vector<SqPublishBreakdown>(controller.n_qps), gpu);
     auto* cmd = static_cast<Command*>(commands_.get());
+    auto* follow_up_entry = static_cast<FollowUpEntry*>(follow_up_entries_.get());
     auto* stamp = static_cast<uint64_t*>(ready_times_.get());
     auto* histograms = static_cast<SqPublishHistogram*>(sq_publish_histograms_.get());
     auto* breakdowns = static_cast<SqPublishBreakdown*>(sq_publish_breakdowns_.get());
     for (uint32_t q = 0; q < controller.n_qps; ++q) {
         queue_views[q].commands = cmd;
         cmd += queue_views[q].cid_count;
+        if (follow_up_entry) {
+            queue_views[q].follow_up_entries = follow_up_entry;
+            follow_up_entry += queue_views[q].cid_count;
+        }
         if (stamp) {
             queue_views[q].ready_times = stamp;
             stamp += controller.h_qps[q]->sq.qs;
@@ -211,6 +222,7 @@ inline PageReader::PageReader(const Controller& controller, const std::vector<Ra
     view_.ranges_ = static_cast<Range*>(ranges_.get());
     view_.data_ = static_cast<const uint8_t*>(data_->vaddr);
     view_.control_ = static_cast<Control*>(control_.get());
+    view_.controller_follow_up_ = static_cast<ControllerFollowUp*>(controller_follow_up_.get());
     view_.queue_count_ = controller.n_qps;
     view_.range_count_ = uint32_t(ranges.size());
     view_.set_count_ = options.cache_slots / options.cache_ways;
@@ -223,6 +235,7 @@ inline PageReader::PageReader(const Controller& controller, const std::vector<Ra
     view_.sq_wait_ns_ = options.sq_wait_ns;
     view_.extra_batch_ = options.extra_batch;
     view_.extra_wait_ns_ = options.extra_wait_ns;
+    view_.controller_extra_threshold_ = options.controller_extra_threshold;
     view_.stage_stride_ = options.stage_stride;
 }
 

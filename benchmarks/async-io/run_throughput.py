@@ -76,6 +76,8 @@ def parse_args(argv=None):
                         help="sample device stages and report service placement")
     parser.add_argument("--extra-batch", type=positive, default=1, help="max main READs per follow-up on each QP")
     parser.add_argument("--extra-wait-us", type=positive, default=4, help="wait limit for a partial follow-up batch")
+    parser.add_argument("--controller-extra-threshold", type=positive, default=0,
+                        help="group main CQEs across all QPs on the controller once this count is reached")
     parser.add_argument("--timeout-seconds", type=positive, default=600)
     parser.add_argument("--dry-run", action="store_true", help="print the matrix without accessing devices")
     args = parser.parse_args(argv)
@@ -103,6 +105,8 @@ def parse_args(argv=None):
         parser.error("invalid benchmark resource configuration")
     if args.extra_batch > 64 or args.extra_wait_us > 1000000:
         parser.error("follow-up batch must be in [1, 64] and wait in [1, 1000000] us")
+    if args.controller_extra_threshold > 2**32 - 1:
+        parser.error("controller follow-up threshold must fit in a uint32")
     args.pages_by_size = {size: 1 << (ops - 1).bit_length() for size, ops in args.ops_by_size.items()}
     return args
 
@@ -142,6 +146,8 @@ def command(args, size, qps, qd, threads):
     cmd = [str(args.binary.resolve())]
     for key, value in options.items():
         cmd.extend(("--" + key, str(value)))
+    if threshold := getattr(args, "controller_extra_threshold", 0):
+        cmd.extend(("--controller-extra-threshold", str(threshold)))
     if args.sq_publish_breakdown:
         cmd.append("--sq-publish-breakdown")
     elif args.sq_publish_profile:
@@ -152,7 +158,7 @@ def command(args, size, qps, qd, threads):
 
 
 def rows_from_log(text, size, qps, qd, threads, ops, pages, extra_batch, extra_wait_us,
-                  sq_publish_profile=False, sq_publish_breakdown=False):
+                  sq_publish_profile=False, sq_publish_breakdown=False, controller_extra_threshold=0):
     keys = ("mode=", "completed=", "main=", "held_cids=", "kernel_us=", "app_sq_tail_cas_attempts=",
             "sq_predecessor_wait_samples=")
     values = dict(token.split("=", 1) for line in text.splitlines() if line.startswith(keys)
@@ -161,8 +167,11 @@ def rows_from_log(text, size, qps, qd, threads, ops, pages, extra_batch, extra_w
         raise ValueError("missing throughput PASS")
     extra = int(values["extra"])
     max_covered = int(values["max_extra_covered"])
-    if not 1 <= max_covered <= extra_batch or not extra <= ops <= extra * max_covered:
+    max_coverage = ops if controller_extra_threshold else extra_batch
+    if not 1 <= max_covered <= max_coverage or not extra <= ops <= extra * max_covered:
         raise ValueError("invalid follow-up READ count or batch coverage")
+    if int(values.get("controller_extra_threshold", 0)) != controller_extra_threshold:
+        raise ValueError("reported controller follow-up threshold does not match the requested threshold")
     physical_ops = ops + extra
     expected = {
         "io_bytes": size, "actual_qps": qps, "sq_depth": qd, "cq_depth": qd, "app_threads": threads,
@@ -351,7 +360,7 @@ def run(args):
                 try:
                     trial.update(rows_from_log(contents, size, qps, qd, threads, ops, pages,
                                                args.extra_batch, args.extra_wait_us, args.sq_publish_profile,
-                                               args.sq_publish_breakdown))
+                                               args.sq_publish_breakdown, args.controller_extra_threshold))
                 except (KeyError, ValueError) as error:
                     raise RuntimeError(f"Invalid result in {log}: {error}") from error
                 trial["status"] = "ok"

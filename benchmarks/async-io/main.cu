@@ -355,6 +355,7 @@ void usage()
               << "  --sq-publish-breakdown        split SQ delay into predecessor and publisher wait\n"
               << "  --stage-profile-stride N      sample device stages and record service block placement\n"
               << "  --extra-batch N --extra-wait-us N   follow-up READ limits per QP (page modes, defaults: 1 and 4)\n"
+              << "  --controller-extra-threshold N    group main CQEs across QPs (page modes, opt-in)\n"
               << "  --cache-slots N --cache-ways N --request-slots N        (page modes)\n"
               << "  --inject-error                  queue mode only\n"
               << "  Defaults: gpu=0 nsid=1 qps=1 queue-depth=16 requests=256 per QP or application lane\n"
@@ -459,6 +460,8 @@ Options parse(int argc, char** argv)
             opts.reader.extra_batch = number(value, option, 1, bam_async::max_extra_batch);
         else if (option == "--extra-wait-us")
             opts.reader.extra_wait_ns = number(value, option, 1, 1000000) * 1000;
+        else if (option == "--controller-extra-threshold")
+            opts.reader.controller_extra_threshold = number(value, option, 1, UINT32_MAX);
         else if (option == "--cache-slots")
             opts.reader.cache_slots = number(value, option, 1, 65536);
         else if (option == "--cache-ways")
@@ -480,7 +483,8 @@ Options parse(int argc, char** argv)
         throw std::runtime_error("SQ publish diagnostics are available only in page modes");
     if (opts.reader.stage_stride && opts.mode != Mode::throughput)
         throw std::runtime_error("Stage diagnostics require throughput mode");
-    if (!page_mode(opts.mode) && (opts.reader.extra_batch != 1 || opts.reader.extra_wait_ns != 4000))
+    if (!page_mode(opts.mode) && (opts.reader.extra_batch != 1 || opts.reader.extra_wait_ns != 4000 ||
+                                  opts.reader.controller_extra_threshold))
         throw std::runtime_error("Follow-up READ batching is available only in page modes");
     if (opts.mode == Mode::throughput) {
 #ifdef BAM_IO_PROFILE
@@ -776,6 +780,7 @@ bool run_page_benchmark(Controller& ctrl, const cudaDeviceProp& props, const Opt
               << " request_slots=" << opts.reader.request_count << " pages=" << opts.pages
               << " sq_batch=" << opts.reader.sq_batch << " sq_wait_ns=" << opts.reader.sq_wait_ns
               << " extra_batch=" << opts.reader.extra_batch << " extra_wait_ns=" << opts.reader.extra_wait_ns
+              << " controller_extra_threshold=" << opts.reader.controller_extra_threshold
               << std::endl;
 
     std::signal(SIGINT, request_stop);
@@ -841,8 +846,9 @@ bool run_page_benchmark(Controller& ctrl, const cudaDeviceProp& props, const Opt
     }
     const uint64_t merged = total.pending >= main ? total.pending - main : 0;
     const bool cold = !throughput || (!total.hits && !merged && main == total.completed);
+    const uint64_t max_coverage = opts.reader.controller_extra_threshold ? main : opts.reader.extra_batch;
     const bool covered = extra && extra <= main && extra_covered == main &&
-                         max_extra_covered <= opts.reader.extra_batch && main <= extra * max_extra_covered;
+                         max_extra_covered <= max_coverage && main <= extra * max_extra_covered;
     const bool ok = drained && covered && main <= total.pending &&
                     total.completed == uint64_t(workers) * opts.requests &&
                     total.hits + total.pending == total.completed && !total.failures && !total.mismatches &&
