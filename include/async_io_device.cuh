@@ -38,6 +38,14 @@ struct SqLockStats {
     uint64_t failures;
 };
 
+struct StageTiming {
+    uint64_t samples;
+    uint64_t ns;
+
+    __host__ __device__ void add(uint64_t elapsed) { ++samples; ns += elapsed; }
+    __host__ __device__ void merge(const StageTiming& other) { samples += other.samples; ns += other.ns; }
+};
+
 struct QueueStats {
     uint64_t main_cqes;
     uint64_t extra_cqes;
@@ -55,6 +63,8 @@ struct QueueStats {
     uint32_t peak_loads;
     uint32_t cancelled_loads;
     uint32_t max_extra_covered;
+    StageTiming sqe_construct, sqe_copy, sq_publish, sq_mmio, cq_busy, cq_empty, cq_mmio;
+    uint64_t cq_sampled_cqes;
 };
 
 namespace detail {
@@ -247,6 +257,7 @@ private:
     uint64_t sq_wait_ns_{};
     uint32_t extra_batch_ = 1;
     uint64_t extra_wait_ns_{};
+    uint32_t stage_stride_{};
 
     __device__ ReadResult submit(RangeId range, PageNo page, void* dst, SqLockStats* sq_lock_stats) const;
     __device__ ReadHandle reserve_request() const;
@@ -255,9 +266,9 @@ private:
     __device__ void copy_page(uint32_t slot, void* dst) const;
     __device__ uint32_t reserve_cid(detail::Queue& queue) const;
     __device__ void write_sqe(uint32_t q, uint32_t ticket, uint32_t cid, bool extra) const;
-    __device__ bool publish(uint32_t q, SqLockStats* sq_lock_stats = nullptr) const;
+    __device__ bool publish(uint32_t q, SqLockStats* sq_lock_stats = nullptr, bool time = false) const;
     __device__ void record_sq_publish(uint32_t q, uint32_t tail, uint32_t count) const;
-    __device__ bool consume_cq(uint32_t q) const;
+    __device__ bool consume_cq(uint32_t q, bool time) const;
     __device__ bool submit_extra(uint32_t q) const;
     __device__ void finish(detail::Queue& queue, uint32_t cid, bool success, uint16_t status) const;
     __device__ void finish_extra(detail::Queue& queue, uint32_t cid, uint16_t status) const;
@@ -490,15 +501,20 @@ __device__ inline void DeviceReader::write_sqe(uint32_t q, uint32_t ticket, uint
     auto& command = queue.commands[cid];
     const auto prp = prps_[command.slot];
     const uint32_t pos = ticket & qp.sq.qs_minus_1;
+    const bool time = !extra && stage_stride_ && ticket % stage_stride_ == q % stage_stride_;
+    const uint64_t build_begin = time ? bam_io_timestamp() : 0;
     nvm_cmd_t entry{};
     nvm_cmd_header(&entry, uint16_t(cid), NVM_IO_READ, qp.nvmNamespace);
     nvm_cmd_data_ptr(&entry, prp.first, extra ? 0 : prp.second);
     nvm_cmd_rw_blks(&entry, command.lba, uint16_t(extra ? 1 : blocks_per_page_));
+    const uint64_t build_end = time ? bam_io_timestamp() : 0;
     Atomic<uint32_t>(command.state).store(extra ? command_extra : command_main, memory_order_release);
     auto* sqe = static_cast<volatile nvm_cmd_t*>(qp.sq.vaddr) + pos;
+    const uint64_t copy_begin = time ? bam_io_timestamp() : 0;
 #pragma unroll
     for (uint32_t i = 0; i < 16; ++i)
         sqe->dword[i] = entry.dword[i];
+    const uint64_t copy_end = time ? bam_io_timestamp() : 0;
 
     // A different lane may ring the doorbell. Publish DMA bytes before the ready mark.
     __threadfence_system();
@@ -510,6 +526,11 @@ __device__ inline void DeviceReader::write_sqe(uint32_t q, uint32_t ticket, uint
     if (timestamp)
         queue.ready_times[pos] = bam_io_timestamp();
     qp.sq.tail_mark[pos].val.store(1, memory_order_release);
+    if (time) {
+        Atomic<uint64_t>(queue.stats.sqe_construct.samples).fetch_add(1, memory_order_relaxed);
+        Atomic<uint64_t>(queue.stats.sqe_construct.ns).fetch_add(build_end - build_begin, memory_order_relaxed);
+        Atomic<uint64_t>(queue.stats.sqe_copy.ns).fetch_add(copy_end - copy_begin, memory_order_relaxed);
+    }
 }
 
 __device__ inline void DeviceReader::record_sq_publish(uint32_t q, uint32_t tail, uint32_t count) const
@@ -549,7 +570,7 @@ __device__ inline void DeviceReader::record_sq_publish(uint32_t q, uint32_t tail
     }
 }
 
-__device__ inline bool DeviceReader::publish(uint32_t q, SqLockStats* sq_lock_stats) const
+__device__ inline bool DeviceReader::publish(uint32_t q, SqLockStats* sq_lock_stats, bool time) const
 {
     using namespace detail;
     auto& sq = qps_[q].sq;
@@ -567,6 +588,7 @@ __device__ inline bool DeviceReader::publish(uint32_t q, SqLockStats* sq_lock_st
     }
     if (!acquired)
         return false;
+    const uint64_t began = time ? bam_io_timestamp() : 0;
     const uint32_t tail = sq.tail.load(memory_order_relaxed);
     uint32_t count = 0;
     while (count < sq.qs_minus_1 &&
@@ -599,7 +621,14 @@ __device__ inline bool DeviceReader::publish(uint32_t q, SqLockStats* sq_lock_st
         const uint32_t first_sample = (q - tail) & (sq_publish_sample_stride - 1);
         if (queue.sq_publish_breakdown || (queue.sq_publish_histogram && first_sample < count))
             record_sq_publish(q, tail, count);
-        ring(sq.db, (tail + count) & sq.qs_minus_1);
+        const uint32_t doorbell = (tail + count) & sq.qs_minus_1;
+        if (time) {
+            const auto stamp = bam_io_timed_doorbell(sq.db, doorbell);
+            queue.stats.sq_publish.add(stamp.before_ns - began);
+            queue.stats.sq_mmio.add(stamp.after_ns - stamp.before_ns);
+        } else {
+            ring(sq.db, doorbell);
+        }
         queue.stats.sq_published += count;
         ++queue.stats.sq_doorbells;
     }
@@ -643,7 +672,7 @@ __device__ inline void DeviceReader::finish_extra(detail::Queue& queue, uint32_t
         queue.stats.max_extra_covered = covered;
 }
 
-__device__ inline bool DeviceReader::consume_cq(uint32_t q) const
+__device__ inline bool DeviceReader::consume_cq(uint32_t q, bool time) const
 {
     using namespace detail;
     auto& qp = qps_[q];
@@ -653,6 +682,7 @@ __device__ inline bool DeviceReader::consume_cq(uint32_t q) const
     const auto* entries = static_cast<const volatile nvm_cpl_t*>(cq.vaddr);
     const uint32_t start = cq.head.load(memory_order_relaxed);
     uint32_t head = start;
+    const uint64_t began = time ? bam_io_timestamp() : 0;
     for (uint32_t i = 0; i < cq_budget && i < cq.qs_minus_1; ++i) {
         const auto& entry = entries[head & cq.qs_minus_1];
         const uint32_t dw3 = entry.dword[3];
@@ -714,9 +744,20 @@ __device__ inline bool DeviceReader::consume_cq(uint32_t q) const
         ++queue.extra_pending;
         Atomic<uint32_t>(command.state).store(command_deferred, memory_order_relaxed);
     }
-    if (head == start)
+    if (head == start) {
+        if (time)
+            queue.stats.cq_empty.add(bam_io_timestamp() - began);
         return false;
-    ring(cq.db, head & cq.qs_minus_1);
+    }
+    const uint32_t doorbell = head & cq.qs_minus_1;
+    if (time) {
+        const auto stamp = bam_io_timed_doorbell(cq.db, doorbell);
+        queue.stats.cq_busy.add(stamp.before_ns - began);
+        queue.stats.cq_mmio.add(stamp.after_ns - stamp.before_ns);
+        queue.stats.cq_sampled_cqes += head - start;
+    } else {
+        ring(cq.db, doorbell);
+    }
     cq.head.store(head, memory_order_release);
     ++queue.stats.cq_doorbells;
     return true;
@@ -787,7 +828,7 @@ __device__ inline void DeviceReader::run_cq(uint32_t q) const
                 return;
             }
         } else if (!Atomic<uint32_t>(control_->protocol_error).load(memory_order_acquire)) {
-            bool progress = consume_cq(q);
+            bool progress = consume_cq(q, stage_stride_ && polls % stage_stride_ == q % stage_stride_);
             if (!Atomic<uint32_t>(control_->protocol_error).load(memory_order_acquire)) {
                 progress |= submit_extra(q);
                 // In direct mode a producer can lose the doorbell lock just as
@@ -808,11 +849,13 @@ __device__ inline void DeviceReader::run_sq(uint32_t q) const
 {
     using namespace detail;
     auto& queue = queues_[q];
+    uint32_t rounds = 0;
     while (!Atomic<uint32_t>(control_->protocol_error).load(memory_order_acquire) &&
            !Atomic<uint32_t>(control_->device_drained).load(memory_order_acquire)) {
         if (admission_drained() && !Atomic<uint32_t>(queue.stats.live_loads).load(memory_order_acquire))
             return;
-        if (!publish(q))
+        const bool time = stage_stride_ && ++rounds % stage_stride_ == q % stage_stride_;
+        if (!publish(q, nullptr, time))
             __nanosleep(64);
     }
 }

@@ -353,6 +353,7 @@ void usage()
               << "  --sq-mode direct|dedicated --sq-batch N --sq-wait-us N  (page modes)\n"
               << "  --sq-publish-profile          sample SQ publish delay and count app tail-lock CAS\n"
               << "  --sq-publish-breakdown        split SQ delay into predecessor and publisher wait\n"
+              << "  --stage-profile-stride N      sample device stages and record service block placement\n"
               << "  --extra-batch N --extra-wait-us N   follow-up READ limits per QP (page modes, defaults: 1 and 4)\n"
               << "  --cache-slots N --cache-ways N --request-slots N        (page modes)\n"
               << "  --inject-error                  queue mode only\n"
@@ -452,6 +453,8 @@ Options parse(int argc, char** argv)
             opts.reader.sq_batch = number(value, option, 1, 65535);
         else if (option == "--sq-wait-us")
             opts.reader.sq_wait_ns = number(value, option, 1, 1000000) * 1000;
+        else if (option == "--stage-profile-stride")
+            opts.reader.stage_stride = number(value, option, 1, 1048576);
         else if (option == "--extra-batch")
             opts.reader.extra_batch = number(value, option, 1, bam_async::max_extra_batch);
         else if (option == "--extra-wait-us")
@@ -475,6 +478,8 @@ Options parse(int argc, char** argv)
         throw std::runtime_error("--inject-error is available only in queue mode");
     if (opts.reader.sq_publish_profile && !page_mode(opts.mode))
         throw std::runtime_error("SQ publish diagnostics are available only in page modes");
+    if (opts.reader.stage_stride && opts.mode != Mode::throughput)
+        throw std::runtime_error("Stage diagnostics require throughput mode");
     if (!page_mode(opts.mode) && (opts.reader.extra_batch != 1 || opts.reader.extra_wait_ns != 4000))
         throw std::runtime_error("Follow-up READ batching is available only in page modes");
     if (opts.mode == Mode::throughput) {
@@ -658,6 +663,7 @@ struct PageLaunch {
     uint32_t grid;
     uint32_t workers;
     bool dedicated;
+    uint32_t blocks_per_sm;
 };
 
 PageLaunch page_launch(const cudaDeviceProp& props, const Options& opts, uint32_t qps)
@@ -684,7 +690,13 @@ PageLaunch page_launch(const cudaDeviceProp& props, const Options& opts, uint32_
         }
         throw std::runtime_error("Page producers and queue services do not fit in the cooperative grid");
     }
-    return {threads, blocks, app, service + app, workers, dedicated};
+    return {threads, blocks, app, service + app, workers, dedicated, uint32_t(active)};
+}
+
+void print_stage(const char* name, const bam_async::StageTiming& time, uint64_t units = 0)
+{
+    std::cout << "stage_metric=" << name << " samples=" << time.samples << " total_ns=" << time.ns
+              << " units=" << (units ? units : time.samples) << '\n';
 }
 
 uint64_t sq_delay_percentile(const bam_async::detail::SqPublishHistogram& histogram,
@@ -728,6 +740,10 @@ bool run_page_benchmark(Controller& ctrl, const cudaDeviceProp& props, const Opt
     check_cuda(cudaMemcpy(remaining.get(), &workers, sizeof(workers), cudaMemcpyHostToDevice),
                "Initialize page worker count");
     BufferPtr gold, latency;
+    BufferPtr service_sms;
+    const uint32_t service_blocks = layout.service_blocks * (1 + uint32_t(layout.dedicated));
+    if (opts.reader.stage_stride)
+        service_sms = zeroed_device_array<uint32_t>(service_blocks, opts.gpu);
     uint32_t samples_per_worker = 0;
     if (!reference.empty()) {
         gold = createBuffer(reference.size() * sizeof(uint32_t), opts.gpu);
@@ -742,7 +758,8 @@ bool run_page_benchmark(Controller& ctrl, const cudaDeviceProp& props, const Opt
                   static_cast<uint8_t*>(destinations.get()), static_cast<const uint8_t*>(gold.get()),
                   static_cast<WorkerStats*>(stats.get()), static_cast<uint64_t*>(latency.get()),
                   static_cast<uint32_t*>(remaining.get()), opts.requests, opts.pages, window, samples_per_worker,
-                  workers, opts.reader.sq_publish_profile};
+                  workers, opts.reader.sq_publish_profile, opts.reader.stage_stride,
+                  static_cast<uint32_t*>(service_sms.get())};
     char gpu_pci[32]{};
     check_cuda(cudaDeviceGetPCIBusId(gpu_pci, sizeof(gpu_pci), opts.gpu), "Query benchmark GPU BDF");
     std::cout << "mode=" << (throughput ? "throughput" : reference.empty() ? "page" : "page-verify")
@@ -788,6 +805,10 @@ bool run_page_benchmark(Controller& ctrl, const cudaDeviceProp& props, const Opt
         total.mismatches += worker.mismatches;
         total.sq_lock.attempts += worker.sq_lock.attempts;
         total.sq_lock.failures += worker.sq_lock.failures;
+        total.submit_accepted.merge(worker.submit_accepted);
+        total.submit_busy.merge(worker.submit_busy);
+        total.check_pending.merge(worker.check_pending);
+        total.check_complete.merge(worker.check_complete);
     }
     uint64_t main = 0, extra = 0, published = 0, reclaimed = 0, sq_db = 0, cq_db = 0;
     uint64_t extra_covered = 0;
@@ -841,6 +862,45 @@ bool run_page_benchmark(Controller& ctrl, const cudaDeviceProp& props, const Opt
     if (elapsed > 0) {
         std::cout << "kernel_us=" << elapsed << " logical_iops=" << total.completed * 1e6 / elapsed
                   << " physical_iops=" << published * 1e6 / elapsed << '\n';
+    }
+    if (opts.reader.stage_stride) {
+        bam_async::QueueStats stats{};
+        for (const auto& q : audit.queues) {
+            stats.sqe_construct.merge(q.sqe_construct);
+            stats.sqe_copy.merge(q.sqe_copy);
+            stats.sq_publish.merge(q.sq_publish);
+            stats.sq_mmio.merge(q.sq_mmio);
+            stats.cq_busy.merge(q.cq_busy);
+            stats.cq_empty.merge(q.cq_empty);
+            stats.cq_mmio.merge(q.cq_mmio);
+            stats.cq_sampled_cqes += q.cq_sampled_cqes;
+        }
+        print_stage("sqe_construct", stats.sqe_construct);
+        print_stage("sqe_copy", stats.sqe_copy);
+        print_stage("sq_publish_work", stats.sq_publish);
+        print_stage("sq_mmio_instruction", stats.sq_mmio);
+        print_stage("cq_consume_batch", stats.cq_busy, stats.cq_sampled_cqes);
+        print_stage("cq_poll_empty", stats.cq_empty);
+        print_stage("cq_mmio_instruction", stats.cq_mmio);
+        print_stage("app_submit_accepted", total.submit_accepted);
+        print_stage("app_submit_busy", total.submit_busy);
+        print_stage("app_check_pending", total.check_pending);
+        print_stage("app_check_complete", total.check_complete);
+        cudaFuncAttributes attributes{};
+        check_cuda(cudaFuncGetAttributes(&attributes, reinterpret_cast<const void*>(kernel)),
+                   "Query page kernel resources");
+        std::cout << "kernel_resources=1 registers_per_thread=" << attributes.numRegs
+                  << " static_smem_bytes_per_block=" << attributes.sharedSizeBytes
+                  << " local_bytes_per_thread=" << attributes.localSizeBytes
+                  << " gpu_sms=" << props.multiProcessorCount
+                  << " max_threads_per_sm=" << props.maxThreadsPerMultiProcessor
+                  << " max_blocks_per_sm=" << layout.blocks_per_sm << '\n';
+        std::vector<uint32_t> sms(service_blocks);
+        check_cuda(cudaMemcpy(sms.data(), service_sms.get(), sms.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost),
+                   "Read service SM placement");
+        for (uint32_t block = 0; block < sms.size(); ++block)
+            std::cout << "service_block=" << block << " role=" << (block < layout.service_blocks ? "cq" : "sq")
+                      << " sm_id=" << sms[block] << '\n';
     }
     if (opts.reader.sq_publish_profile) {
         const auto& histogram = audit.sq_publish_histogram;

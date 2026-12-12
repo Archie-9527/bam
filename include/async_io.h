@@ -23,6 +23,7 @@ struct ReaderOptions {
     uint64_t extra_wait_ns = 4000;
     bool sq_publish_profile = false;
     bool sq_publish_breakdown = false;
+    uint32_t stage_stride = 0;
 };
 
 struct ReaderAudit {
@@ -222,6 +223,7 @@ inline PageReader::PageReader(const Controller& controller, const std::vector<Ra
     view_.sq_wait_ns_ = options.sq_wait_ns;
     view_.extra_batch_ = options.extra_batch;
     view_.extra_wait_ns_ = options.extra_wait_ns;
+    view_.stage_stride_ = options.stage_stride;
 }
 
 inline ReaderAudit PageReader::audit() const
@@ -243,8 +245,10 @@ inline ReaderAudit PageReader::audit() const
                "Audit async CIDs");
     check_cuda(cudaMemcpy(&control, control_.get(), sizeof(control), cudaMemcpyDeviceToHost),
                "Read async controller state");
-    for (const auto& queue : queues)
+    for (auto& queue : queues) {
+        queue.stats.sqe_copy.samples = queue.stats.sqe_construct.samples;
         result.queues.push_back(queue.stats);
+    }
     if (sq_publish_histograms_) {
         std::vector<SqPublishHistogram> histograms(queues.size());
         check_cuda(cudaMemcpy(histograms.data(), sq_publish_histograms_.get(),

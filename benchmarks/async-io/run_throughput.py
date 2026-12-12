@@ -72,6 +72,8 @@ def parse_args(argv=None):
                         help="sample SQ publish latency and count application tail-lock CAS")
     parser.add_argument("--sq-publish-breakdown", action="store_true",
                         help="profile SQ publish and split the delay at the ready prefix")
+    parser.add_argument("--stage-profile-stride", type=positive,
+                        help="sample device stages and report service placement")
     parser.add_argument("--extra-batch", type=positive, default=1, help="max main READs per follow-up on each QP")
     parser.add_argument("--extra-wait-us", type=positive, default=4, help="wait limit for a partial follow-up batch")
     parser.add_argument("--timeout-seconds", type=positive, default=600)
@@ -144,6 +146,8 @@ def command(args, size, qps, qd, threads):
         cmd.append("--sq-publish-breakdown")
     elif args.sq_publish_profile:
         cmd.append("--sq-publish-profile")
+    if args.stage_profile_stride:
+        cmd.extend(("--stage-profile-stride", str(args.stage_profile_stride)))
     return cmd
 
 
