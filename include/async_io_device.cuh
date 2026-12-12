@@ -78,6 +78,15 @@ struct SqPublishHistogram {
     uint64_t counts[sq_publish_delay_buckets];
 };
 
+struct SqPublishBreakdown {
+    SqPublishHistogram predecessor;
+    SqPublishHistogram publisher;
+    uint64_t prefix_ready_ns;
+    uint64_t predecessor_ns;
+    uint64_t publisher_ns;
+    uint64_t predecessor_samples;
+};
+
 // 16 ns buckets below 128 ns, then eight buckets per power of two.
 __device__ inline unsigned sq_publish_delay_bucket(uint64_t ns)
 {
@@ -128,6 +137,7 @@ struct Queue {
     Command* commands;
     uint64_t* ready_times;
     SqPublishHistogram* sq_publish_histogram;
+    SqPublishBreakdown* sq_publish_breakdown;
     uint64_t extra_since_ns;
     uint32_t cid_count;
     uint32_t cid_cursor;
@@ -246,6 +256,7 @@ private:
     __device__ uint32_t reserve_cid(detail::Queue& queue) const;
     __device__ void write_sqe(uint32_t q, uint32_t ticket, uint32_t cid, bool extra) const;
     __device__ bool publish(uint32_t q, SqLockStats* sq_lock_stats = nullptr) const;
+    __device__ void record_sq_publish(uint32_t q, uint32_t tail, uint32_t count) const;
     __device__ bool consume_cq(uint32_t q) const;
     __device__ bool submit_extra(uint32_t q) const;
     __device__ void finish(detail::Queue& queue, uint32_t cid, bool success, uint16_t status) const;
@@ -491,7 +502,7 @@ __device__ inline void DeviceReader::write_sqe(uint32_t q, uint32_t ticket, uint
 
     // A different lane may ring the doorbell. Publish DMA bytes before the ready mark.
     __threadfence_system();
-    bool timestamp = sq_mode_ == SqMode::dedicated ||
+    bool timestamp = sq_mode_ == SqMode::dedicated || queue.sq_publish_breakdown ||
                      (queue.sq_publish_histogram && ((ticket ^ q) & (sq_publish_sample_stride - 1)) == 0);
 #ifdef BAM_IO_PROFILE
     timestamp = true;
@@ -499,6 +510,43 @@ __device__ inline void DeviceReader::write_sqe(uint32_t q, uint32_t ticket, uint
     if (timestamp)
         queue.ready_times[pos] = bam_io_timestamp();
     qp.sq.tail_mark[pos].val.store(1, memory_order_release);
+}
+
+__device__ inline void DeviceReader::record_sq_publish(uint32_t q, uint32_t tail, uint32_t count) const
+{
+    using namespace detail;
+    auto& queue = queues_[q];
+    const uint32_t mask = qps_[q].sq.qs_minus_1;
+    uint32_t sample = (q - tail) & (sq_publish_sample_stride - 1);
+    // Snapshot before the doorbell allows the device to reclaim these slots.
+    const uint64_t stamp = bam_io_timestamp();
+    auto& total = *queue.sq_publish_histogram;
+    if (auto* split = queue.sq_publish_breakdown) {
+        uint64_t ready_prefix = split->prefix_ready_ns;
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint64_t ready = queue.ready_times[(tail + i) & mask];
+            // Include predecessors from earlier doorbells and keep the maximum in ticket order.
+            if (ready > ready_prefix)
+                ready_prefix = ready;
+            if (i == sample) {
+                const uint64_t predecessor = ready_prefix - ready;
+                const uint64_t publisher = stamp - ready_prefix;
+                ++total.counts[sq_publish_delay_bucket(stamp - ready)];
+                ++split->predecessor.counts[sq_publish_delay_bucket(predecessor)];
+                ++split->publisher.counts[sq_publish_delay_bucket(publisher)];
+                split->predecessor_ns += predecessor;
+                split->publisher_ns += publisher;
+                split->predecessor_samples += predecessor != 0;
+                sample += sq_publish_sample_stride;
+            }
+        }
+        split->prefix_ready_ns = ready_prefix;
+    } else {
+        for (; sample < count; sample += sq_publish_sample_stride) {
+            const uint64_t ready = queue.ready_times[(tail + sample) & mask];
+            ++total.counts[sq_publish_delay_bucket(stamp - ready)];
+        }
+    }
 }
 
 __device__ inline bool DeviceReader::publish(uint32_t q, SqLockStats* sq_lock_stats) const
@@ -548,15 +596,9 @@ __device__ inline bool DeviceReader::publish(uint32_t q, SqLockStats* sq_lock_st
         // CQ may see the completion as soon as the MMIO write reaches the controller.
         sq.tail.store(tail + count, memory_order_release);
         __threadfence_system();
-        // Read sampled timestamps before the doorbell lets the device reclaim these slots.
         const uint32_t first_sample = (q - tail) & (sq_publish_sample_stride - 1);
-        if (queue.sq_publish_histogram && first_sample < count) {
-            const uint64_t stamp = bam_io_timestamp();
-            for (uint32_t i = first_sample; i < count; i += sq_publish_sample_stride) {
-                const uint32_t pos = (tail + i) & sq.qs_minus_1;
-                ++queue.sq_publish_histogram->counts[sq_publish_delay_bucket(stamp - queue.ready_times[pos])];
-            }
-        }
+        if (queue.sq_publish_breakdown || (queue.sq_publish_histogram && first_sample < count))
+            record_sq_publish(q, tail, count);
         ring(sq.db, (tail + count) & sq.qs_minus_1);
         queue.stats.sq_published += count;
         ++queue.stats.sq_doorbells;

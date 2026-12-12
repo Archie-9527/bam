@@ -352,6 +352,7 @@ void usage()
               << "  --reference FILE                required in verify and page-verify modes\n"
               << "  --sq-mode direct|dedicated --sq-batch N --sq-wait-us N  (page modes)\n"
               << "  --sq-publish-profile          sample SQ publish delay and count app tail-lock CAS\n"
+              << "  --sq-publish-breakdown        split SQ delay into predecessor and publisher wait\n"
               << "  --extra-batch N --extra-wait-us N   follow-up READ limits per QP (page modes, defaults: 1 and 4)\n"
               << "  --cache-slots N --cache-ways N --request-slots N        (page modes)\n"
               << "  --inject-error                  queue mode only\n"
@@ -379,8 +380,10 @@ Options parse(int argc, char** argv)
     Options opts;
     for (int i = 1; i < argc; ++i) {
         const std::string option = argv[i];
-        if (option == "--sq-publish-profile") {
+        if (option == "--sq-publish-profile" || option == "--sq-publish-breakdown") {
             opts.reader.sq_publish_profile = true;
+            if (option == "--sq-publish-breakdown")
+                opts.reader.sq_publish_breakdown = true;
             continue;
         }
         if (option == "--inject-error") {
@@ -471,7 +474,7 @@ Options parse(int argc, char** argv)
     if (opts.inject_error && opts.mode != Mode::queue)
         throw std::runtime_error("--inject-error is available only in queue mode");
     if (opts.reader.sq_publish_profile && !page_mode(opts.mode))
-        throw std::runtime_error("--sq-publish-profile is available only in page modes");
+        throw std::runtime_error("SQ publish diagnostics are available only in page modes");
     if (!page_mode(opts.mode) && (opts.reader.extra_batch != 1 || opts.reader.extra_wait_ns != 4000))
         throw std::runtime_error("Follow-up READ batching is available only in page modes");
     if (opts.mode == Mode::throughput) {
@@ -849,6 +852,16 @@ bool run_page_benchmark(Controller& ctrl, const cudaDeviceProp& props, const Opt
                   << " sq_publish_samples=" << samples
                   << " sq_ready_to_db_p50_ns=" << sq_delay_percentile(histogram, samples, 50)
                   << " sq_ready_to_db_p99_ns=" << sq_delay_percentile(histogram, samples, 99) << '\n';
+        if (opts.reader.sq_publish_breakdown) {
+            const auto& split = audit.sq_publish_breakdown;
+            std::cout << "sq_predecessor_wait_samples=" << split.predecessor_samples
+                      << " sq_predecessor_wait_mean_ns=" << (samples ? double(split.predecessor_ns) / samples : 0)
+                      << " sq_publisher_wait_mean_ns=" << (samples ? double(split.publisher_ns) / samples : 0)
+                      << " sq_predecessor_wait_p50_ns=" << sq_delay_percentile(split.predecessor, samples, 50)
+                      << " sq_predecessor_wait_p99_ns=" << sq_delay_percentile(split.predecessor, samples, 99)
+                      << " sq_publisher_wait_p50_ns=" << sq_delay_percentile(split.publisher, samples, 50)
+                      << " sq_publisher_wait_p99_ns=" << sq_delay_percentile(split.publisher, samples, 99) << '\n';
+        }
     }
 #ifdef BAM_IO_PROFILE
     std::cout << "phase_checks=" << cq_checks << " phase_misses=" << cq_misses

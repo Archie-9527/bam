@@ -22,6 +22,7 @@ struct ReaderOptions {
     uint32_t extra_batch = 1;
     uint64_t extra_wait_ns = 4000;
     bool sq_publish_profile = false;
+    bool sq_publish_breakdown = false;
 };
 
 struct ReaderAudit {
@@ -32,6 +33,7 @@ struct ReaderAudit {
     bool protocol_error = false;
     bool device_drained = false;
     detail::SqPublishHistogram sq_publish_histogram{};
+    detail::SqPublishBreakdown sq_publish_breakdown{};
 };
 
 // Owns a read-only cache and the async software state. The controller and its
@@ -51,6 +53,7 @@ private:
     DmaPtr data_, lists_;
     BufferPtr prps_, ranges_, slots_, sets_, requests_, control_, queues_, commands_, ready_times_;
     BufferPtr sq_publish_histograms_;
+    BufferPtr sq_publish_breakdowns_;
     DeviceReader view_;
     size_t command_count_ = 0;
 };
@@ -163,17 +166,21 @@ inline PageReader::PageReader(const Controller& controller, const std::vector<Ra
     }
 
     commands_ = createBuffer(command_count_ * sizeof(Command), gpu);
-    bool timestamp_sq = options.sq_mode == SqMode::dedicated || options.sq_publish_profile;
+    const bool profile_sq = options.sq_publish_profile || options.sq_publish_breakdown;
+    bool timestamp_sq = options.sq_mode == SqMode::dedicated || profile_sq;
 #ifdef BAM_IO_PROFILE
     timestamp_sq = true;
 #endif
     if (timestamp_sq)
         ready_times_ = createBuffer(timestamp_count * sizeof(uint64_t), gpu);
-    if (options.sq_publish_profile)
+    if (profile_sq)
         sq_publish_histograms_ = upload(std::vector<SqPublishHistogram>(controller.n_qps), gpu);
+    if (options.sq_publish_breakdown)
+        sq_publish_breakdowns_ = upload(std::vector<SqPublishBreakdown>(controller.n_qps), gpu);
     auto* cmd = static_cast<Command*>(commands_.get());
     auto* stamp = static_cast<uint64_t*>(ready_times_.get());
     auto* histograms = static_cast<SqPublishHistogram*>(sq_publish_histograms_.get());
+    auto* breakdowns = static_cast<SqPublishBreakdown*>(sq_publish_breakdowns_.get());
     for (uint32_t q = 0; q < controller.n_qps; ++q) {
         queue_views[q].commands = cmd;
         cmd += queue_views[q].cid_count;
@@ -183,6 +190,8 @@ inline PageReader::PageReader(const Controller& controller, const std::vector<Ra
         }
         if (histograms)
             queue_views[q].sq_publish_histogram = &histograms[q];
+        if (breakdowns)
+            queue_views[q].sq_publish_breakdown = &breakdowns[q];
     }
 
     prps_ = upload(prps, gpu);
@@ -244,6 +253,22 @@ inline ReaderAudit PageReader::audit() const
         for (const auto& histogram : histograms)
             for (unsigned i = 0; i < sq_publish_delay_buckets; ++i)
                 result.sq_publish_histogram.counts[i] += histogram.counts[i];
+    }
+    if (sq_publish_breakdowns_) {
+        std::vector<SqPublishBreakdown> breakdowns(queues.size());
+        check_cuda(cudaMemcpy(breakdowns.data(), sq_publish_breakdowns_.get(),
+                              breakdowns.size() * sizeof(SqPublishBreakdown), cudaMemcpyDeviceToHost),
+                   "Read SQ publish delay breakdowns");
+        auto& total = result.sq_publish_breakdown;
+        for (const auto& split : breakdowns) {
+            total.predecessor_ns += split.predecessor_ns;
+            total.publisher_ns += split.publisher_ns;
+            total.predecessor_samples += split.predecessor_samples;
+            for (unsigned i = 0; i < sq_publish_delay_buckets; ++i) {
+                total.predecessor.counts[i] += split.predecessor.counts[i];
+                total.publisher.counts[i] += split.publisher.counts[i];
+            }
+        }
     }
     for (const auto& slot : slots)
         result.slot_references += slot.refs;

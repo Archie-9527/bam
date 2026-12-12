@@ -70,6 +70,8 @@ def parse_args(argv=None):
     parser.add_argument("--sq-wait-us", type=positive, default=4)
     parser.add_argument("--sq-publish-profile", action="store_true",
                         help="sample SQ publish latency and count application tail-lock CAS")
+    parser.add_argument("--sq-publish-breakdown", action="store_true",
+                        help="profile SQ publish and split the delay at the ready prefix")
     parser.add_argument("--extra-batch", type=positive, default=1, help="max main READs per follow-up on each QP")
     parser.add_argument("--extra-wait-us", type=positive, default=4, help="wait limit for a partial follow-up batch")
     parser.add_argument("--timeout-seconds", type=positive, default=600)
@@ -138,14 +140,17 @@ def command(args, size, qps, qd, threads):
     cmd = [str(args.binary.resolve())]
     for key, value in options.items():
         cmd.extend(("--" + key, str(value)))
-    if args.sq_publish_profile:
+    if args.sq_publish_breakdown:
+        cmd.append("--sq-publish-breakdown")
+    elif args.sq_publish_profile:
         cmd.append("--sq-publish-profile")
     return cmd
 
 
 def rows_from_log(text, size, qps, qd, threads, ops, pages, extra_batch, extra_wait_us,
-                  sq_publish_profile=False):
-    keys = ("mode=", "completed=", "main=", "held_cids=", "kernel_us=", "app_sq_tail_cas_attempts=")
+                  sq_publish_profile=False, sq_publish_breakdown=False):
+    keys = ("mode=", "completed=", "main=", "held_cids=", "kernel_us=", "app_sq_tail_cas_attempts=",
+            "sq_predecessor_wait_samples=")
     values = dict(token.split("=", 1) for line in text.splitlines() if line.startswith(keys)
                   for token in line.split() if "=" in token)
     if "PASS" not in text.splitlines() or values.get("mode") != "throughput":
@@ -184,7 +189,7 @@ def rows_from_log(text, size, qps, qd, threads, ops, pages, extra_batch, extra_w
                max_cids_per_qp=int(values["max_cids_per_qp"]),
                sq_doorbells=int(values["sq_doorbells"]), gpu_pci=values["gpu_pci"],
                extra_reads=extra, mean_main_reads_per_extra=ops / extra, max_extra_covered=max_covered)
-    if sq_publish_profile:
+    if sq_publish_profile or sq_publish_breakdown:
         fields = ("app_sq_tail_cas_attempts", "app_sq_tail_cas_failures", "sq_publish_samples",
                   "sq_ready_to_db_p50_ns", "sq_ready_to_db_p99_ns")
         row.update({key: int(values[key]) for key in fields})
@@ -193,6 +198,18 @@ def rows_from_log(text, size, qps, qd, threads, ops, pages, extra_batch, extra_w
                 or not 0 <= failures <= attempts or not 0 <= samples <= physical_ops
                 or not 0 <= p50 <= p99 or bool(samples) != bool(p50)):
             raise ValueError("invalid SQ publish profile")
+    if sq_publish_breakdown:
+        blocked = int(values["sq_predecessor_wait_samples"])
+        if not 0 <= blocked <= row["sq_publish_samples"]:
+            raise ValueError("invalid SQ predecessor wait count")
+        row["sq_predecessor_wait_samples"] = blocked
+        for stage in ("predecessor", "publisher"):
+            prefix = f"sq_{stage}_wait_"
+            mean = float(values[prefix + "mean_ns"])
+            p50, p99 = (int(values[prefix + key]) for key in ("p50_ns", "p99_ns"))
+            if not math.isfinite(mean) or mean < 0 or not 0 <= p50 <= p99:
+                raise ValueError(f"invalid SQ {stage} wait")
+            row.update({prefix + "mean_ns": mean, prefix + "p50_ns": p50, prefix + "p99_ns": p99})
     return row
 
 
@@ -329,7 +346,8 @@ def run(args):
                     raise RuntimeError(f"Benchmark exited with {rc}; see {log}")
                 try:
                     trial.update(rows_from_log(contents, size, qps, qd, threads, ops, pages,
-                                               args.extra_batch, args.extra_wait_us, args.sq_publish_profile))
+                                               args.extra_batch, args.extra_wait_us, args.sq_publish_profile,
+                                               args.sq_publish_breakdown))
                 except (KeyError, ValueError) as error:
                     raise RuntimeError(f"Invalid result in {log}: {error}") from error
                 trial["status"] = "ok"

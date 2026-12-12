@@ -231,6 +231,13 @@ sudo python3 benchmarks/async-io/run_throughput.py \
 
 保持应用线程数、在途窗口和 block 大小相同，对照 `direct` 与 `dedicated --sq-batch 1`。`dedicated` 的应用线程 CAS 计数为零。延迟测量针对 GPU 发布侧，控制器收到门铃的时刻另需设备侧采样。吞吐基线用关闭采样的结果。
 
+将采样开关换成 `--sq-publish-breakdown` 可进一步拆分等待。对同一 QP 中的 SQ ticket `i`，记 `R[i]` 为它的就绪时间，`P[i] = max(R[0..i])` 为截至该 ticket 的前缀全部就绪的时间，`D[i]` 为发布它的门铃写入前的时间。
+
+- `sq_predecessor_wait_*` 统计 `P[i] - R[i]`，衡量等待前序 SQE 就绪的时间。`sq_predecessor_wait_samples` 是有正等待的样本数。
+- `sq_publisher_wait_*` 统计 `D[i] - P[i]`，包含前缀就绪后的发布等待、扫描和 fence 的一部分，以及配置的凑批等待。
+
+两段使用同一批采样 SQE，均值可相加，百分位需要分别解读。分位数使用直方图区间上界，零延迟落在 0–15 ns 桶。拆分需要为每条 SQE 取时间戳，并在写门铃前额外遍历 batch，因此用同样的插桩配置对照两种模式，用无插桩结果报告吞吐。
+
 ### 4096 次故障轮询与附加 READ 合批对照
 
 先用 `d9d0486` 构建二进制并运行第一轮。这个提交只改了 CQ lane 读取控制器故障状态的间隔，每 4096 次循环读取一次。第二轮切到包含合批实现的提交，重新构建后运行同一条命令，追加 `--extra-batch 8 --extra-wait-us 4`，并为 `--out` 指定新的目录。保持同一 SwarmIO 实例、GPU、LBA、线程数和 SQ 配置。
