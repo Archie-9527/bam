@@ -44,7 +44,8 @@ __forceinline__ __device__ uint64_t get_id(uint64_t x, uint64_t y) {
 inline __device__ void check_swarmio_fault(const nvm_queue_t* q, uint32_t& spins)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-    if (q->controller_status && (++spins & 255) == 0) {
+    // Match the 4096-spin baseline cadence for CSTS MMIO reads only.
+    if (q->controller_status && (++spins & 4095) == 0) {
         uint32_t status;
         asm volatile("ld.mmio.relaxed.sys.global.u32 %0, [%1];"
                      : "=r"(status) : "l"(q->controller_status) : "memory");
